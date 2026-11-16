@@ -32,7 +32,7 @@ tight, and stays out of your way the rest of the time.
 - **Never in the way.** The card never takes focus, and clicks pass
   through it while it's idle. Rest the cursor on it for a moment to
   interact, and drag it wherever you like. It remembers the spot on each
-  monitor.
+  monitor. Pin it from the header to keep it on screen.
 - **Runway bars.** Each row shows how much space is left before the
   threshold, with a notch at every warning level.
 - **Sensible defaults.** Internal drives are watched out of the box. USB
@@ -104,8 +104,9 @@ kept.
 
 | Where | What |
 |---|---|
-| Tray icon, left-click | Show the card with every drive. Click again to hide it. |
+| Tray icon, left-click | Show the card with every drive. Click again to hide it (a pinned card stays). |
 | Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch), Font…, Edit config.json, Quit drivecap |
+| Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
 | Card header **Zz** | Snooze every drive that needs attention and hide the card. Click again to wake them. |
 | Card header ◐ | Idle opacity (how see-through the card is when you're not pointing at it) |
 | Card header ⚙ | Snooze length, font, edit config, quit |
@@ -143,6 +144,7 @@ drivecap keeps running on its previous settings and logs a warning.
   "idleOpacityPct": 50,
   "snooze": "10min",                // "10min" | "1h" | "nextLevel"
   "mode": "expanded",               // "expanded" | "minimized"
+  "pinned": false,                  // true = the card stays on screen (header pin)
   "font": { "face": "Segoe UI", "pointSize": 9, "weight": 400 },
   "colors": { "light": { "warning": "#C77800" }, "dark": {} },
   "scalePct": 100,

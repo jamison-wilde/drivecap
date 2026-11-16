@@ -60,6 +60,16 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 - Snoozed surface does not fade in for periodic reminders.
 - Snooze-all (header Zz, or right-click/tray Snooze ▸ applied to all) hides the card immediately (fade out starts at once, no linger). Waking all does not hide. (User, 2026-11-15.)
 
+### Pin (decided)
+
+- Header **Pin** button, leftmost: Pin, Zz, opacity, settings, chevron. Drawn inverted (the Zz "active" look) while pinned.
+- Pinned = the card never fades out on its own: no hold, linger or fade-out expiry. It stays until unpinned.
+- A pin does not change opacity or click-through: at rest the card sits at idle opacity and is click-through; resting the cursor on it makes it interactive at full opacity as usual, and leaving lingers back to rest. (Separate from the dire pin, which forces full opacity and interactivity; with both, dire wins.)
+- Unpinning lingers (`linger_ms`), then fades out as normal unless something else holds the card (hover, dire, hold time left).
+- Pin wins over hide requests: snooze-all's immediate hide leaves a pinned card up; a tray left-click on a visible pinned card shows it as a tray click on a hidden card would (expanded, full opacity for the hold) instead of hiding it.
+- Persisted as `"pinned"` in `config.json` (default `false`), saved on toggle, honoured at startup (the card fades in and stays) and on live reload.
+- (User, 2026-11-16.)
+
 ## 5. Surface (decided — see `docs/design/`)
 
 Visual spec = **option 2a, stack card** in `docs/design/handoff/README.md` (tokens, sizes, states, timings, halo, popups, click-through rules). Screenshots in `docs/design/screenshots/`. That handoff was written assuming drivecap lived inside exbar; **these overrides apply:**
