@@ -565,7 +565,13 @@ impl Controller {
         self.vis.set_pinned(pinned, now, t);
         // A pinned card never hides, so a tray showing's forced expansion
         // ends once it is back at rest (hold over, cursor gone, linger over).
-        if self.force_expanded && self.vis.user_pinned() && self.vis.at_rest() {
+        // A cursor still arriving (not yet rested) also keeps it, so the
+        // rows being aimed at never vanish under it.
+        if self.force_expanded
+            && self.vis.user_pinned()
+            && self.vis.at_rest()
+            && !self.vis.cursor_on_card()
+        {
             self.force_expanded = false;
         }
 
@@ -1442,6 +1448,22 @@ mod tests {
         assert_eq!(c.view(T0 + 11_900).mode, Mode::Expanded, "lingering");
         tick_through(&mut c, T0 + 11_900, T0 + 12_500);
         assert_eq!(c.view(T0 + 12_500).mode, Mode::Minimized);
+    }
+
+    #[test]
+    fn tray_expansion_on_pinned_card_holds_while_the_cursor_is_arriving() {
+        let cfg = Config {
+            mode: Mode::Minimized,
+            ..pinned_cfg()
+        };
+        let mut c = ctl_with(cfg, true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        c.handle(Input::TrayClick, T0 + 1_000);
+        tick_through(&mut c, T0 + 1_000, T0 + 6_950);
+        // Cursor lands just before the hold ends (T0 + 7_000); not yet rested.
+        c.handle(Input::Cursor { inside: true }, T0 + 6_950);
+        tick_through(&mut c, T0 + 6_950, T0 + 7_050);
+        assert_eq!(c.view(T0 + 7_050).mode, Mode::Expanded);
     }
 
     #[test]
