@@ -247,8 +247,12 @@ impl Visibility {
         } else {
             self.release(now, t);
         }
-        // Dropping the dire pin under a user pin returns to idle alpha.
-        self.fade_toward_target(now);
+        // Dropping the dire pin under a user pin returns to idle alpha. A
+        // hidden or fading-out card keeps its ramp: re-targeting it would
+        // pop a fade-out back to idle, or leave a stale ramp for the next show.
+        if !matches!(self.phase, Phase::Hidden | Phase::FadingOut) {
+            self.fade_toward_target(now);
+        }
     }
 
     /// Polled cursor position. Resting inside for `hover_rest_ms` makes the
@@ -361,6 +365,19 @@ impl Visibility {
     pub fn needs_fast_anim(&self, now: u64, _t: &Timings) -> bool {
         self.is_visible()
             && (matches!(self.phase, Phase::FadingIn | Phase::FadingOut) || now < self.ramp.end())
+    }
+
+    /// Settled and untouched: holding, not interactive, nothing but the
+    /// user pin holding it, no tray showing. The resting state of a
+    /// user-pinned card.
+    pub fn at_rest(&self) -> bool {
+        self.phase == Phase::Holding && !self.interactive && !self.engaged() && !self.tray_forced
+    }
+
+    /// The last polled cursor position was on the card (a hover rest may
+    /// be under way).
+    pub fn cursor_on_card(&self) -> bool {
+        self.hover_since.is_some()
     }
 
     /// True from `show(Tray)` until the card is hidden (or, while
@@ -745,6 +762,54 @@ mod tests {
         v.tick(7000, &t());
         assert!(!v.tray_forced());
         assert_eq!(at(&mut v, 7300), (Phase::Holding, 127));
+    }
+
+    #[test]
+    fn user_pin_drag_end_lingers_back_to_rest() {
+        let mut v = user_pinned();
+        v.tick(1000, &t());
+        v.button_down(1000);
+        v.drag_end(2000, &t());
+        assert_eq!(v.phase(), Phase::Lingering);
+        assert_eq!(at(&mut v, 5000), (Phase::Holding, 127));
+        assert!(v.click_through());
+    }
+
+    #[test]
+    fn user_pin_preview_close_lingers_back_to_rest() {
+        let mut v = user_pinned();
+        v.tick(1000, &t());
+        v.set_preview_opacity(Some(80), 1000, &t());
+        v.set_preview_opacity(None, 2000, &t());
+        assert_eq!(v.phase(), Phase::Lingering);
+        assert_eq!(at(&mut v, 5000), (Phase::Holding, 127));
+        assert!(v.click_through());
+    }
+
+    #[test]
+    fn user_pinned_card_at_rest_only_when_settled() {
+        let mut v = user_pinned();
+        v.tick(200, &t());
+        assert!(v.at_rest());
+        hover(&mut v, 1000);
+        assert!(!v.at_rest());
+        v.cursor(false, 2000, &t());
+        assert!(!v.at_rest(), "lingering");
+        v.tick(5000, &t());
+        assert!(v.at_rest());
+        v.show(ShowReason::Tray, 5000, &t());
+        assert!(!v.at_rest(), "tray hold");
+    }
+
+    #[test]
+    fn cursor_on_card_tracks_polled_position() {
+        let mut v = user_pinned();
+        v.tick(200, &t());
+        assert!(!v.cursor_on_card());
+        v.cursor(true, 300, &t());
+        assert!(v.cursor_on_card());
+        v.cursor(false, 350, &t());
+        assert!(!v.cursor_on_card());
     }
 
     #[test]

@@ -116,6 +116,10 @@ pub enum AnimRate {
     Off,
     /// 50 ms: visible, nothing ramping.
     Slow50,
+    /// 100 ms: a user-pinned card at rest with the cursor elsewhere. Still
+    /// polls the cursor; once it lands on the card the rate returns to 50 ms
+    /// for the hover rest, so the rest is detected at most ~100 ms late.
+    Rest100,
     /// 16 ms: an alpha ramp is animating.
     Fast16,
     /// 33 ms (~30 fps): only the dire halo / border pulse animates. The
@@ -559,6 +563,11 @@ impl Controller {
         self.vis.set_user_pinned(self.cfg.pinned, now, t);
         let pinned = self.vols.any_awake_dire(now);
         self.vis.set_pinned(pinned, now, t);
+        // A pinned card never hides, so a tray showing's forced expansion
+        // ends once it is back at rest (hold over, cursor gone, linger over).
+        if self.force_expanded && self.vis.user_pinned() && self.vis.at_rest() {
+            self.force_expanded = false;
+        }
 
         let view = self.view(now);
         let relayout = view.mode != self.last_view.mode
@@ -603,6 +612,12 @@ impl Controller {
             AnimRate::Fast16
         } else if self.last_view.halo {
             AnimRate::Halo33
+        } else if self.popup.is_none()
+            && self.vis.user_pinned()
+            && self.vis.at_rest()
+            && !self.vis.cursor_on_card()
+        {
+            AnimRate::Rest100
         } else if self.vis.is_visible() || self.popup.is_some() {
             AnimRate::Slow50
         } else {
@@ -1390,6 +1405,89 @@ mod tests {
         c.handle(Input::ConfigReloaded(Config::default()), T0 + 1_000);
         assert!(!c.visibility().user_pinned());
         tick_through(&mut c, T0 + 1_000, T0 + 10_000);
+        assert!(!c.visibility().is_visible());
+    }
+
+    #[test]
+    fn tray_expansion_on_pinned_card_ends_with_the_hold() {
+        let cfg = Config {
+            mode: Mode::Minimized,
+            ..pinned_cfg()
+        };
+        let mut c = ctl_with(cfg, true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        c.handle(Input::TrayClick, T0 + 1_000);
+        tick_through(&mut c, T0 + 1_000, T0 + 6_900);
+        assert_eq!(c.view(T0 + 6_900).mode, Mode::Expanded);
+        let fx = tick_through(&mut c, T0 + 6_900, T0 + 7_500);
+        assert_eq!(c.view(T0 + 7_500).mode, Mode::Minimized);
+        assert!(fx.contains(&Effect::Relayout));
+    }
+
+    #[test]
+    fn tray_expansion_on_pinned_card_waits_for_the_cursor_to_leave() {
+        let cfg = Config {
+            mode: Mode::Minimized,
+            ..pinned_cfg()
+        };
+        let mut c = ctl_with(cfg, true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        c.handle(Input::TrayClick, T0 + 1_000);
+        c.handle(Input::Cursor { inside: true }, T0 + 6_000);
+        c.handle(Input::Cursor { inside: true }, T0 + 6_200);
+        tick_through(&mut c, T0 + 6_200, T0 + 9_000);
+        assert_eq!(c.view(T0 + 9_000).mode, Mode::Expanded, "hovered");
+        c.handle(Input::Cursor { inside: false }, T0 + 9_000);
+        tick_through(&mut c, T0 + 9_000, T0 + 11_900);
+        assert_eq!(c.view(T0 + 11_900).mode, Mode::Expanded, "lingering");
+        tick_through(&mut c, T0 + 11_900, T0 + 12_500);
+        assert_eq!(c.view(T0 + 12_500).mode, Mode::Minimized);
+    }
+
+    #[test]
+    fn pinned_card_at_rest_polls_at_100ms() {
+        let mut c = ctl_with(pinned_cfg(), true);
+        let fx = tick_through(&mut c, T0, T0 + 1_000);
+        assert!(fx.contains(&Effect::SetAnim(AnimRate::Rest100)));
+        assert_eq!(c.anim_rate(T0 + 1_000), AnimRate::Rest100);
+    }
+
+    #[test]
+    fn pinned_card_polls_at_50ms_while_the_cursor_is_on_it() {
+        let mut c = ctl_with(pinned_cfg(), true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        let fx = c.handle(Input::Cursor { inside: true }, T0 + 1_000);
+        assert!(fx.contains(&Effect::SetAnim(AnimRate::Slow50)));
+    }
+
+    #[test]
+    fn unpinned_holding_card_keeps_50ms() {
+        let mut c = ctl();
+        sample(&mut c, 11.0, T0);
+        tick_through(&mut c, T0, T0 + 1_000);
+        assert_eq!(c.anim_rate(T0 + 1_000), AnimRate::Slow50);
+    }
+
+    #[test]
+    fn snooze_all_on_dire_pinned_card_keeps_it_at_rest() {
+        let mut c = ctl_with(pinned_cfg(), true);
+        sample(&mut c, 1.0, T0);
+        tick_through(&mut c, T0, T0 + 1_000);
+        assert!(!c.visibility().click_through(), "dire pin");
+        cmd(&mut c, Command::SnoozeAll, T0 + 1_000);
+        tick_through(&mut c, T0 + 1_000, T0 + 10_000);
+        assert_eq!(c.visibility().phase(), Phase::Holding);
+        assert!(c.visibility().click_through());
+        assert_eq!(c.alpha(T0 + 10_000), 127);
+    }
+
+    #[test]
+    fn unpin_during_fade_in_still_hides() {
+        let mut c = ctl();
+        c.handle(Input::ConfigReloaded(pinned_cfg()), T0 + 10);
+        assert_eq!(c.visibility().phase(), Phase::FadingIn);
+        c.handle(Input::ConfigReloaded(Config::default()), T0 + 100);
+        tick_through(&mut c, T0 + 100, T0 + 10_000);
         assert!(!c.visibility().is_visible());
     }
 

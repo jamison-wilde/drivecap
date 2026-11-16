@@ -606,6 +606,7 @@ fn anim_interval(rate: AnimRate) -> Option<u32> {
     match rate {
         AnimRate::Off => None,
         AnimRate::Slow50 => Some(50),
+        AnimRate::Rest100 => Some(100),
         AnimRate::Fast16 => Some(16),
         AnimRate::Halo33 => Some(33),
     }
@@ -645,6 +646,7 @@ mod tests {
     fn anim_rates_map_to_timer_intervals() {
         assert_eq!(anim_interval(AnimRate::Off), None);
         assert_eq!(anim_interval(AnimRate::Slow50), Some(50));
+        assert_eq!(anim_interval(AnimRate::Rest100), Some(100));
         assert_eq!(anim_interval(AnimRate::Fast16), Some(16));
         assert_eq!(anim_interval(AnimRate::Halo33), Some(33));
     }
