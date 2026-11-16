@@ -66,7 +66,8 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 - Pinned = the card never fades out on its own: no hold, linger or fade-out expiry. It stays until unpinned.
 - A pin does not change opacity or click-through: at rest the card sits at idle opacity and is click-through; resting the cursor on it makes it interactive at full opacity as usual, and leaving lingers back to rest. (Separate from the dire pin, which forces full opacity and interactivity; with both, dire wins.)
 - Unpinning lingers (`linger_ms`), then fades out as normal unless something else holds the card (hover, dire, hold time left).
-- Pin wins over hide requests: snooze-all's immediate hide leaves a pinned card up; a tray left-click on a visible pinned card shows it as a tray click on a hidden card would (expanded, full opacity for the hold) instead of hiding it.
+- Pin wins over hide requests: snooze-all's immediate hide leaves a pinned card up; a tray left-click on a visible pinned card shows it as a tray click on a hidden card would (expanded, full opacity for the hold) instead of hiding it. Both end with that showing: once the hold is over and the cursor has left (and its linger run out), the card returns to the configured mode at idle opacity — never relayouting under the cursor.
+- A pinned card at rest (idle, cursor elsewhere) polls the cursor every 100 ms instead of 50 ms; with the cursor on it the 50 ms rate resumes for the hover rest.
 - Persisted as `"pinned"` in `config.json` (default `false`), saved on toggle, honoured at startup (the card fades in and stays) and on live reload.
 - (User, 2026-11-16.)
 
@@ -76,6 +77,7 @@ Visual spec = **option 2a, stack card** in `docs/design/handoff/README.md` (toke
 
 | Handoff says | Drivecap does |
 |---|---|
+| Width 270 | Width 294: the header gained a fifth button (Pin, §4), and the title keeps its room |
 | "sibling of the exbar toolbar", toolbar font/grip | Standalone app; keep the look (it's a family resemblance), default font `DEFAULT_GUI_FONT` |
 | Enabled toggle in exbar's `+` menu; off by default | Installing drivecap is the opt-in. "Disable disk warnings" in settings popup/right-click becomes **Quit drivecap** (or pause — builder's call, mark it) |
 | `~/.exbar/config.json` | `~/.drivecap/config.json` |

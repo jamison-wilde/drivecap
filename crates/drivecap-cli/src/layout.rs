@@ -128,7 +128,9 @@ pub struct RowLayout {
 /// Transparent margin around the card for the dire halo (logical px).
 pub const HALO_MARGIN: i32 = 8;
 
-const CARD_W: i32 = 270;
+/// 270 in the handoff, plus one header button and gap for Pin, so the
+/// title keeps its room ("Snoozed · next level" fits at 100 %).
+const CARD_W: i32 = 294;
 const HEADER_H: i32 = 28;
 const HEADER_PAD_L: i32 = 9;
 const HEADER_PAD_R: i32 = 3;
@@ -368,13 +370,13 @@ mod tests {
     }
 
     #[test]
-    fn card_width_270_at_100pct() {
-        assert_eq!(lay(&three_rows(), 100).card.w, 270);
+    fn card_width_294_at_100pct() {
+        assert_eq!(lay(&three_rows(), 100).card.w, 294);
     }
 
     #[test]
     fn card_width_scales_150pct() {
-        assert_eq!(lay(&three_rows(), 150).card.w, 405);
+        assert_eq!(lay(&three_rows(), 150).card.w, 441);
     }
 
     #[test]
@@ -401,18 +403,18 @@ mod tests {
     fn row_internals_at_100pct() {
         let l = lay(&three_rows(), 100);
         let r = l.rows[1];
-        assert_eq!(r.row, Rect::new(8, 8 + 28 + 39, 270, 39));
+        assert_eq!(r.row, Rect::new(8, 8 + 28 + 39, 294, 39));
         assert_eq!(r.letter, Rect::new(18, r.row.y + 5, 24, 20));
         assert_eq!(r.label.x, 18 + 24 + 6);
-        assert_eq!(r.snooze, Rect::new(8 + 270 - 6 - 20, r.row.y + 5, 20, 20));
-        assert_eq!(r.bar, Rect::new(18, r.row.y + 28, 270 - 10 - 6 - 4, 3));
+        assert_eq!(r.snooze, Rect::new(8 + 294 - 6 - 20, r.row.y + 5, 20, 20));
+        assert_eq!(r.bar, Rect::new(18, r.row.y + 28, 294 - 10 - 6 - 4, 3));
         assert_eq!(r.bar.bottom() + 8, r.row.bottom());
     }
 
     #[test]
     fn header_left_items() {
         let l = lay(&three_rows(), 100);
-        assert_eq!(l.header, Rect::new(8, 8, 270, 28));
+        assert_eq!(l.header, Rect::new(8, 8, 294, 28));
         assert_eq!(l.grip, Rect::new(8 + 9, 8 + 8, 6, 12));
         assert_eq!(l.dot, Rect::new(l.grip.right() + 6, 8 + 10, 8, 8));
         assert_eq!(l.title.x, l.dot.right() + 6);
@@ -508,6 +510,13 @@ mod tests {
         v.title = "x".repeat(200);
         let l = lay(&v, 100);
         assert_eq!(l.title.right() + 6, btn(&l, HeaderButton::Pin).x);
+    }
+
+    #[test]
+    fn title_room_kept_at_132_with_five_buttons() {
+        let mut v = three_rows();
+        v.title = "x".repeat(200);
+        assert_eq!(lay(&v, 100).title.w, 132);
     }
 
     #[test]

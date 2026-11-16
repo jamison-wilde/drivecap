@@ -53,14 +53,14 @@ tight, and stays out of your way the rest of the time.
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-light.png">
-        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="420">
+        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="456">
       </picture>
       <br><sub>Expanded: every watched drive, worst first</sub>
     </td>
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-minimized-light.png">
-        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="420">
+        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="448">
       </picture>
       <br><sub>Minimized: only drives that need attention</sub>
     </td>
