@@ -292,6 +292,9 @@ pub struct Config {
     pub scale_pct: u32,
     pub dire_halo: bool,
     pub level_gaps: bool,
+    /// Header pin: the card stays on screen (at idle opacity, click-through
+    /// at rest) until unpinned.
+    pub pinned: bool,
 }
 
 /// Accepts any JSON number for a percentage so `1000` clamps instead of
@@ -318,6 +321,7 @@ impl Default for Config {
             scale_pct: 100,
             dire_halo: true,
             level_gaps: true,
+            pinned: false,
         }
     }
 }
@@ -519,6 +523,14 @@ mod tests {
         assert_eq!(c.scale_pct, 100);
         assert!(c.dire_halo && c.level_gaps);
         assert!(!c.include_usb);
+        assert!(!c.pinned);
+    }
+
+    #[test]
+    fn pinned_reads_camel_case_key() {
+        let c = Config::from_json_str(r#"{"pinned": true}"#).unwrap();
+        assert!(c.pinned);
+        assert!(c.to_json_string().contains("\"pinned\": true"));
     }
 
     #[test]
@@ -632,6 +644,7 @@ mod tests {
             scale_pct: 150,
             dire_halo: false,
             level_gaps: false,
+            pinned: true,
             ..Config::default()
         };
         c.timings.hold_ms = 5000;

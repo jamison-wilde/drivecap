@@ -62,6 +62,8 @@ pub struct SurfaceView {
     pub dot: Dot,
     /// Every at-risk volume is snoozed (header Zz drawn inverted).
     pub snooze_all_active: bool,
+    /// Header pin on (pin button drawn active). Set by the controller.
+    pub pinned: bool,
     pub rows: Vec<RowView>,
     /// A non-snoozed volume is dire.
     pub halo: bool,
@@ -207,6 +209,7 @@ pub fn build_view(
         title,
         dot,
         snooze_all_active: all_snoozed,
+        pinned: false,
         rows,
         halo: worst == Some(Zone::Dire),
         mode,

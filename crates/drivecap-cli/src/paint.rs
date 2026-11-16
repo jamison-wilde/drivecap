@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 pub use fonts::{Fonts, GdiMeasure};
 pub(crate) use gdi::text;
-use glyphs::{glyph_chevron, glyph_gear, glyph_opacity};
+use glyphs::{glyph_chevron, glyph_gear, glyph_opacity, glyph_pin};
 
 use crate::config::Mode;
 use crate::error::DrivecapResult;
@@ -92,8 +92,12 @@ impl Ctx<'_> {
     }
 
     fn header_look(&self, b: HeaderButton) -> ButtonLook {
-        let inverted =
-            self.active == Some(b) || (b == HeaderButton::SnoozeAll && self.view.snooze_all_active);
+        let on = match b {
+            HeaderButton::SnoozeAll => self.view.snooze_all_active,
+            HeaderButton::Pin => self.view.pinned,
+            _ => false,
+        };
+        let inverted = on || self.active == Some(b);
         let hovered = self.hover == Some(Hit::Button(b));
         self.button_look(hovered, inverted, self.pal.surface, self.pal.text)
     }
@@ -214,7 +218,7 @@ fn fill_bar(buf: &mut [u32], w: i32, h: i32, bar: &Rect, rv: &RowView, bg: Rgb, 
     }
 }
 
-/// Pass 2, header: title and the four button glyphs.
+/// Pass 2, header: title and the five button glyphs.
 fn draw_header_text(hdc: HDC, l: &CardLayout, cx: &Ctx) {
     let f = cx.fonts;
     let title_font = f.get(TextStyle::BodySemibold);
@@ -223,6 +227,7 @@ fn draw_header_text(hdc: HDC, l: &CardLayout, cx: &Ctx) {
     for (b, r) in l.buttons {
         let look = cx.header_look(b);
         match b {
+            HeaderButton::Pin => glyph_pin(hdc, r, &look, cx.m),
             HeaderButton::SnoozeAll => {
                 text(hdc, "Zz", r, f.get(TextStyle::Glyph), look.glyph, DT_CENTER)
             }
@@ -557,6 +562,7 @@ mod tests {
             title: "Disk space".into(),
             dot: Dot::DireAccent,
             snooze_all_active: false,
+            pinned: false,
             rows: vec![
                 row("E:", "SanDisk 64GB", "1.4 GB", RowState::Dire, 0.07),
                 row("C:", "Windows", "14.8 GB", RowState::Warning, 0.74),
@@ -695,6 +701,37 @@ mod tests {
     }
 
     #[test]
+    fn pin_button_inverted_only_while_pinned() {
+        let corner = |pinned: bool| {
+            let mut view = sample_view();
+            view.pinned = pinned;
+            let s = render(&view, false, None, true);
+            let pin = s.layout.buttons[HeaderButton::Pin as usize].1;
+            (s.painter.pixel(pin.x + 3, pin.y + 2), opaque(s.pal.text))
+        };
+        let (px, text) = corner(true);
+        assert_eq!(px, text);
+        let (px, text) = corner(false);
+        assert_ne!(px, text);
+    }
+
+    #[test]
+    fn pin_glyph_is_drawn() {
+        for pinned in [false, true] {
+            let mut view = sample_view();
+            view.pinned = pinned;
+            let s = render(&view, true, None, true);
+            let pin = s.layout.buttons[HeaderButton::Pin as usize].1;
+            let look = if pinned { s.pal.surface } else { s.pal.text };
+            let inked = (pin.x..pin.right())
+                .flat_map(|x| (pin.y..pin.bottom()).map(move |y| (x, y)))
+                .filter(|&(x, y)| s.painter.pixel(x, y) == opaque(look))
+                .count();
+            assert!(inked > 20, "pinned={pinned}: {inked} glyph pixels");
+        }
+    }
+
+    #[test]
     fn halo_mode_paints_margin_border_mode_does_not() {
         let halo = render(&sample_view(), false, Some(850), true);
         let l = &halo.layout;
@@ -810,9 +847,14 @@ mod tests {
         let mut mini = sample_view();
         mini.rows = vec![row("C:", "Windows", "9.8 GB", RowState::Warning, 0.49)];
         (mini.mode, mini.halo, mini.dot) = (Mode::Minimized, false, Dot::Warning);
+        // The expanded shot shows the header pin on.
+        let pinned = SurfaceView {
+            pinned: true,
+            ..sample_view()
+        };
         for dark in [true, false] {
             let theme = if dark { "dark" } else { "light" };
-            let card = render_at(&sample_view(), dark, 150, Some(400), true);
+            let card = render_at(&pinned, dark, 150, Some(400), true);
             super::readme::write_painter(&format!("card-{theme}"), &card.painter);
             let small = render_at(&mini, dark, 150, None, true);
             super::readme::write_painter(&format!("card-minimized-{theme}"), &small.painter);

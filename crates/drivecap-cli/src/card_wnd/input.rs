@@ -24,6 +24,7 @@ pub(super) fn click_command(down: Hit, up: Hit) -> Option<Command> {
         return None;
     }
     match down {
+        Hit::Button(HeaderButton::Pin) => Some(Command::TogglePin),
         Hit::Button(HeaderButton::SnoozeAll) => Some(Command::SnoozeAll),
         Hit::Button(HeaderButton::Opacity) => Some(Command::OpenOpacityPopup),
         Hit::Button(HeaderButton::Settings) => Some(Command::OpenSettingsPopup),
@@ -177,6 +178,7 @@ mod tests {
             title: "Snoozed".into(),
             dot: Dot::Muted,
             snooze_all_active: false,
+            pinned: false,
             rows: Vec::new(),
             halo: false,
             mode: Mode::Minimized,
@@ -187,7 +189,7 @@ mod tests {
     #[test]
     fn hover_reports_the_target_under_an_interactive_cursor() {
         let l = header_only();
-        let (_, chevron) = l.buttons[3];
+        let (_, chevron) = l.buttons[HeaderButton::Chevron as usize];
         let at = Some((chevron.x + 1, chevron.y + 1));
         assert_eq!(
             hover_for(at, &l, true),
@@ -213,6 +215,7 @@ mod tests {
     fn header_buttons_map_to_commands() {
         let b = Hit::Button;
         let click = |h| click_command(b(h), b(h));
+        assert_eq!(click(HeaderButton::Pin), Some(Command::TogglePin));
         assert_eq!(click(HeaderButton::SnoozeAll), Some(Command::SnoozeAll));
         assert_eq!(
             click(HeaderButton::Opacity),

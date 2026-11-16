@@ -389,6 +389,7 @@ mod tests {
             title: String::new(),
             dot: Dot::Muted,
             snooze_all_active: false,
+            pinned: false,
             rows,
             halo: false,
             mode: Mode::Expanded,

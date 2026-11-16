@@ -1,5 +1,5 @@
 //! Card visibility state machine: fade in / hold / fade out, hover rest,
-//! linger, pinning (dire) and click-through. Pure — the card window polls
+//! linger, pinning (dire and user) and click-through. Pure — the card window polls
 //! the cursor, forwards mouse events and calls [`Visibility::tick`] on its
 //! animation timer, then applies [`Visibility::alpha`] and
 //! [`Visibility::click_through`].
@@ -118,6 +118,9 @@ pub struct Visibility {
     hover_since: Option<u64>,
     interactive: bool,
     pinned: bool,
+    /// Header pin: holds the card without changing its alpha or
+    /// click-through (unlike the dire `pinned`).
+    user_pinned: bool,
     dragging: bool,
     tray_forced: bool,
     preview_opacity: Option<u8>,
@@ -149,6 +152,7 @@ impl Visibility {
             hover_since: None,
             interactive: false,
             pinned: false,
+            user_pinned: false,
             dragging: false,
             tray_forced: false,
             preview_opacity: None,
@@ -187,9 +191,10 @@ impl Visibility {
     }
 
     /// Starts fading out now (tray click on a visible card). No-op while
-    /// pinned, hidden or already fading out.
+    /// pinned (dire or user), hidden or already fading out.
     pub fn hide(&mut self, now: u64) {
-        if self.pinned || matches!(self.phase, Phase::Hidden | Phase::FadingOut) {
+        if self.pinned || self.user_pinned || matches!(self.phase, Phase::Hidden | Phase::FadingOut)
+        {
             return;
         }
         self.hovered = false;
@@ -207,19 +212,43 @@ impl Visibility {
             return;
         }
         self.pinned = pinned;
+        self.apply_pin(pinned, now, t);
+    }
+
+    /// Header pin: keeps the card on screen (fading in if needed) at its
+    /// usual idle alpha and click-through; unpinning lingers, then fades.
+    /// Idempotent like [`Visibility::set_pinned`].
+    pub fn set_user_pinned(&mut self, pinned: bool, now: u64, t: &Timings) {
+        self.capture(t);
+        if pinned == self.user_pinned {
+            return;
+        }
+        self.user_pinned = pinned;
+        self.apply_pin(pinned, now, t);
+    }
+
+    pub fn user_pinned(&self) -> bool {
+        self.user_pinned
+    }
+
+    /// Shared tail of the two pin setters.
+    fn apply_pin(&mut self, pinned: bool, now: u64, t: &Timings) {
         if pinned {
             match self.phase {
                 Phase::Hidden | Phase::FadingOut => {
                     self.start_fade_in(now);
                     self.hold_until = self.fade_in_until;
                 }
-                Phase::Lingering => self.phase = Phase::Holding,
-                Phase::FadingIn | Phase::Holding => {}
+                // The dire pin holds at once; under a user pin alone the
+                // linger runs out back into Holding (see `tick`).
+                Phase::Lingering if self.pinned => self.phase = Phase::Holding,
+                Phase::Lingering | Phase::FadingIn | Phase::Holding => {}
             }
-            self.fade_toward_target(now);
         } else {
             self.release(now, t);
         }
+        // Dropping the dire pin under a user pin returns to idle alpha.
+        self.fade_toward_target(now);
     }
 
     /// Polled cursor position. Resting inside for `hover_rest_ms` makes the
@@ -271,8 +300,21 @@ impl Visibility {
         loop {
             match self.phase {
                 Phase::FadingIn if now >= self.fade_in_until => self.phase = Phase::Holding,
+                // A user-pinned card never hides, so a tray showing's full
+                // alpha ends with its hold instead.
+                Phase::Holding
+                    if self.user_pinned && self.tray_forced && now >= self.hold_until =>
+                {
+                    self.tray_forced = false;
+                    self.fade_toward_target(now);
+                }
                 Phase::Holding if !self.held() && now >= self.hold_until => {
                     self.begin_fade_out(self.hold_until.max(self.ramp.start));
+                }
+                // User-pinned: the linger ends back at rest, click-through.
+                Phase::Lingering if self.user_pinned && now >= self.linger_until => {
+                    self.phase = Phase::Holding;
+                    self.interactive = false;
                 }
                 Phase::Lingering if now >= self.linger_until => {
                     self.begin_fade_out(self.linger_until.max(self.ramp.start));
@@ -321,7 +363,8 @@ impl Visibility {
             && (matches!(self.phase, Phase::FadingIn | Phase::FadingOut) || now < self.ramp.end())
     }
 
-    /// True from `show(Tray)` until the card is hidden.
+    /// True from `show(Tray)` until the card is hidden (or, while
+    /// user-pinned, until the tray hold ends).
     pub fn tray_forced(&self) -> bool {
         self.tray_forced
     }
@@ -352,6 +395,12 @@ impl Visibility {
 
     /// Something keeps the card from lingering or fading out.
     fn held(&self) -> bool {
+        self.engaged() || self.user_pinned
+    }
+
+    /// Held by something other than the user pin: no linger at all (a
+    /// user-pinned card still lingers, back into Holding).
+    fn engaged(&self) -> bool {
         self.hovered || self.dragging || self.pinned || self.preview_opacity.is_some()
     }
 
@@ -407,10 +456,10 @@ impl Visibility {
         self.fade_toward_target(now);
     }
 
-    /// Hover, drag or pin ended: linger (never cutting a hold short) unless
+    /// Hover, drag or a pin ended: linger (never cutting a hold short) unless
     /// something else still holds the card.
     fn release(&mut self, now: u64, t: &Timings) {
-        if self.held() || matches!(self.phase, Phase::Hidden | Phase::FadingOut) {
+        if self.engaged() || matches!(self.phase, Phase::Hidden | Phase::FadingOut) {
             return;
         }
         self.phase = Phase::Lingering;
@@ -581,6 +630,121 @@ mod tests {
         assert_eq!(at(&mut v, 1200), (Phase::Lingering, 127));
         assert_eq!(at(&mut v, 4000).0, Phase::FadingOut);
         assert!(v.click_through());
+    }
+
+    fn user_pinned() -> Visibility {
+        let mut v = Visibility::new();
+        v.set_user_pinned(true, 0, &t());
+        v
+    }
+
+    #[test]
+    fn user_pin_while_hidden_fades_in() {
+        let mut v = user_pinned();
+        assert_eq!(v.phase(), Phase::FadingIn);
+        assert_eq!(at(&mut v, 200), (Phase::Holding, 127));
+    }
+
+    #[test]
+    fn user_pin_never_expires() {
+        let mut v = shown(ShowReason::Reminder);
+        v.set_user_pinned(true, 1000, &t());
+        assert_eq!(at(&mut v, 10_000_000).0, Phase::Holding);
+    }
+
+    #[test]
+    fn user_pin_rests_idle_and_click_through() {
+        let mut v = user_pinned();
+        assert_eq!(at(&mut v, 100_000), (Phase::Holding, 127));
+        assert!(v.click_through());
+    }
+
+    #[test]
+    fn user_pin_hover_still_grabs() {
+        let mut v = user_pinned();
+        v.tick(200, &t());
+        hover(&mut v, 1000);
+        assert!(!v.click_through());
+        assert_eq!(at(&mut v, 1500), (Phase::Holding, 255));
+    }
+
+    #[test]
+    fn user_pin_survives_leaving_after_hover() {
+        let mut v = user_pinned();
+        hover(&mut v, 1000);
+        v.cursor(false, 2000, &t());
+        assert_eq!(v.phase(), Phase::Lingering);
+        assert!(!v.click_through(), "interactive until the linger ends");
+        assert_eq!(at(&mut v, 4999).0, Phase::Lingering);
+        assert_eq!(at(&mut v, 5000), (Phase::Holding, 127));
+        assert!(v.click_through(), "pin does not keep it interactive");
+        assert_eq!(at(&mut v, 100_000), (Phase::Holding, 127));
+    }
+
+    #[test]
+    fn user_unpin_lingers_then_hides() {
+        let mut v = user_pinned();
+        v.tick(50_000, &t());
+        v.set_user_pinned(false, 50_000, &t());
+        assert_eq!(v.phase(), Phase::Lingering);
+        assert_eq!(at(&mut v, 52_999).0, Phase::Lingering);
+        assert_eq!(at(&mut v, 53_000).0, Phase::FadingOut);
+        assert_eq!(at(&mut v, 53_600), (Phase::Hidden, 0));
+    }
+
+    #[test]
+    fn user_unpin_while_hovered_keeps_holding() {
+        let mut v = user_pinned();
+        hover(&mut v, 1000);
+        v.set_user_pinned(false, 2000, &t());
+        assert_eq!(at(&mut v, 100_000).0, Phase::Holding);
+    }
+
+    #[test]
+    fn hide_is_no_op_while_user_pinned() {
+        let mut v = user_pinned();
+        v.tick(1000, &t());
+        v.hide(1000);
+        assert_eq!(at(&mut v, 5000), (Phase::Holding, 127));
+    }
+
+    #[test]
+    fn user_pin_is_idempotent() {
+        let mut v = user_pinned();
+        v.tick(1000, &t());
+        v.set_user_pinned(true, 1000, &t());
+        assert_eq!(v.phase(), Phase::Holding);
+        assert!(v.user_pinned());
+    }
+
+    #[test]
+    fn dire_pin_wins_over_user_pin() {
+        let mut v = user_pinned();
+        v.set_pinned(true, 0, &t());
+        assert_eq!(at(&mut v, 500), (Phase::Holding, 255));
+        assert!(!v.click_through());
+    }
+
+    #[test]
+    fn dropping_dire_pin_keeps_user_pinned_card_at_idle() {
+        let mut v = user_pinned();
+        v.set_pinned(true, 0, &t());
+        v.tick(500, &t());
+        v.set_pinned(false, 500, &t());
+        assert!(v.click_through());
+        assert_eq!(at(&mut v, 100_000), (Phase::Holding, 127));
+    }
+
+    #[test]
+    fn tray_show_on_user_pinned_card_is_full_for_the_hold_only() {
+        let mut v = user_pinned();
+        v.tick(1000, &t());
+        v.show(ShowReason::Tray, 1000, &t());
+        assert_eq!(at(&mut v, 1300), (Phase::Holding, 255));
+        assert_eq!(at(&mut v, 6999).1, 255);
+        v.tick(7000, &t());
+        assert!(!v.tray_forced());
+        assert_eq!(at(&mut v, 7300), (Phase::Holding, 127));
     }
 
     #[test]

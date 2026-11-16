@@ -10,7 +10,9 @@
 //! - **Showing:** any crossing, dire entry, reminder or unreachable drop
 //!   shows the card, and every warning volume's reminder is pushed a full
 //!   interval out so a reminder never trails a showing.
-//! - **Pinning:** the card is pinned while any non-snoozed volume is dire.
+//! - **Pinning:** the card is pinned while any non-snoozed volume is dire,
+//!   and held on screen (without the dire pin's full alpha) while the
+//!   header pin (`config.pinned`) is on.
 //! - **Change detection:** the controller remembers the last view, alpha,
 //!   click-through, tray state and animation rate it reported and emits
 //!   [`Effect::Relayout`], [`Effect::Redraw`], [`Effect::SetClickThrough`],
@@ -44,6 +46,8 @@ pub enum Command {
     SnoozeRow(usize),
     /// Header Zz: snooze every at-risk volume, or wake them all if all are snoozed.
     SnoozeAll,
+    /// Header pin: keep the card on screen until unpinned (persisted).
+    TogglePin,
     SnoozeWith(SnoozeTarget, SnoozeChoice),
     ToggleMode,
     SetSnoozeChoice(SnoozeChoice),
@@ -199,6 +203,7 @@ impl Controller {
                 title: String::new(),
                 dot: Dot::Muted,
                 snooze_all_active: false,
+                pinned: false,
                 rows: Vec::new(),
                 halo: false,
                 mode: Mode::Expanded,
@@ -264,14 +269,16 @@ impl Controller {
             })
             .collect();
         let mode = self.display_mode();
-        build_view(
+        let mut view = build_view(
             &rows,
             mode,
             self.cfg.snooze.label(),
             self.cfg.level_gaps,
             now,
             &self.cfg.timings,
-        )
+        );
+        view.pinned = self.cfg.pinned;
+        view
     }
 
     /// Card window alpha (0–255).
@@ -414,9 +421,11 @@ impl Controller {
         self.vis.hide(now);
     }
 
-    /// Tray left-click: hide a showing card, else force-show it.
+    /// Tray left-click: hide a showing card, else force-show it. A pinned
+    /// card is never hidden, so it is force-shown instead.
     fn tray_click(&mut self, now: u64) {
-        if self.vis.is_visible() && self.vis.phase() != Phase::FadingOut {
+        let showing = self.vis.is_visible() && self.vis.phase() != Phase::FadingOut;
+        if showing && !self.cfg.pinned {
             self.vis.hide(now);
         } else {
             self.show(ShowReason::Tray, now);
@@ -436,6 +445,10 @@ impl Controller {
                 if !was_all && self.view(now).snooze_all_active {
                     self.hide_after_snooze(now);
                 }
+            }
+            Command::TogglePin => {
+                self.cfg.pinned = !self.cfg.pinned;
+                fx.extend([Effect::SaveConfig, Effect::Redraw]);
             }
             Command::SnoozeWith(SnoozeTarget::All, choice) => {
                 self.vols.snooze_all(choice, now);
@@ -535,14 +548,17 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    /// Re-pins, then emits whatever the adapter must re-apply.
+    /// Re-pins (header pin, then dire), then emits whatever the adapter
+    /// must re-apply.
     fn finish(&mut self, now: u64, fx: &mut Vec<Effect>) {
         if !self.vis.is_visible() {
             // The forced-expanded showing is over; the next one forces again.
             self.force_expanded = false;
         }
+        let t = &self.cfg.timings;
+        self.vis.set_user_pinned(self.cfg.pinned, now, t);
         let pinned = self.vols.any_awake_dire(now);
-        self.vis.set_pinned(pinned, now, &self.cfg.timings);
+        self.vis.set_pinned(pinned, now, t);
 
         let view = self.view(now);
         let relayout = view.mode != self.last_view.mode
@@ -1310,5 +1326,77 @@ mod tests {
             fx.contains(&Effect::UpdateTray),
             "colour overrides may have changed"
         );
+    }
+
+    fn pinned_cfg() -> Config {
+        Config {
+            pinned: true,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn toggle_pin_flips_config_and_saves() {
+        let mut c = ctl();
+        let fx = cmd(&mut c, Command::TogglePin, T0 + 10);
+        assert!(c.config().pinned && c.view(T0 + 10).pinned);
+        assert!(fx.contains(&Effect::SaveConfig) && fx.contains(&Effect::Redraw));
+        cmd(&mut c, Command::TogglePin, T0 + 20);
+        assert!(!c.config().pinned && !c.view(T0 + 20).pinned);
+    }
+
+    #[test]
+    fn toggle_pin_keeps_a_showing_card_up() {
+        let mut c = ctl();
+        sample(&mut c, 11.0, T0);
+        cmd(&mut c, Command::TogglePin, T0 + 1_000);
+        tick_through(&mut c, T0 + 1_000, T0 + 60_000);
+        assert_eq!(c.visibility().phase(), Phase::Holding);
+    }
+
+    #[test]
+    fn startup_pinned_shows_the_card() {
+        let c = ctl_with(pinned_cfg(), true);
+        assert!(c.visibility().is_visible() && c.visibility().user_pinned());
+    }
+
+    #[test]
+    fn snooze_all_does_not_hide_a_pinned_card() {
+        let mut c = ctl_with(pinned_cfg(), true);
+        sample(&mut c, 11.0, T0);
+        tick_through(&mut c, T0, T0 + 1_000);
+        cmd(&mut c, Command::SnoozeAll, T0 + 1_000);
+        assert_eq!(c.visibility().phase(), Phase::Holding);
+    }
+
+    #[test]
+    fn tray_click_on_pinned_card_shows_forced_expanded() {
+        let cfg = Config {
+            mode: Mode::Minimized,
+            ..pinned_cfg()
+        };
+        let mut c = ctl_with(cfg, true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        c.handle(Input::TrayClick, T0 + 1_000);
+        assert_eq!(c.visibility().phase(), Phase::Holding);
+        assert!(c.visibility().tray_forced());
+        assert_eq!(c.view(T0 + 1_000).mode, Mode::Expanded);
+    }
+
+    #[test]
+    fn config_reload_unpins() {
+        let mut c = ctl_with(pinned_cfg(), true);
+        tick_through(&mut c, T0, T0 + 1_000);
+        c.handle(Input::ConfigReloaded(Config::default()), T0 + 1_000);
+        assert!(!c.visibility().user_pinned());
+        tick_through(&mut c, T0 + 1_000, T0 + 10_000);
+        assert!(!c.visibility().is_visible());
+    }
+
+    #[test]
+    fn config_reload_pins() {
+        let mut c = ctl();
+        c.handle(Input::ConfigReloaded(pinned_cfg()), T0 + 10);
+        assert!(c.visibility().is_visible() && c.visibility().user_pinned());
     }
 }

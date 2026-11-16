@@ -1,5 +1,6 @@
-//! Header glyphs (Builder's calls): opacity = circle outline with the
-//! left half filled; gear = 8-tooth polygon with a hole; chevron =
+//! Header glyphs (Builder's calls): pin = upright push-pin silhouette
+//! (cap, shank, collar) over a needle stroke; opacity = circle outline with
+//! the left half filled; gear = 8-tooth polygon with a hole; chevron =
 //! two-segment polyline. Drawn with GDI over the button's opaque fill.
 
 use windows::Win32::Foundation::POINT;
@@ -12,6 +13,43 @@ use crate::layout::{Metrics, Rect};
 /// Glyph stroke width: 1.5 logical px, rounded down, at least 1.
 pub(super) fn stroke(m: &Metrics) -> i32 {
     (m.px(3) / 2).max(1)
+}
+
+/// Upright push-pin: a filled cap-shank-collar silhouette (logical px,
+/// centred, 14 tall) above a needle stroke.
+pub(super) fn glyph_pin(hdc: HDC, r: Rect, look: &ButtonLook, m: &Metrics) {
+    let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+    let at = |x: f32, y: f32| POINT {
+        x: (cx + x * m.s).round() as i32,
+        y: (cy + y * m.s).round() as i32,
+    };
+    let body = [
+        at(-3.5, -7.0),
+        at(3.5, -7.0),
+        at(3.5, -5.5),
+        at(2.0, -5.5),
+        at(2.0, -1.5),
+        at(4.5, 1.0),
+        at(4.5, 2.5),
+        at(-4.5, 2.5),
+        at(-4.5, 1.0),
+        at(-2.0, -1.5),
+        at(-2.0, -5.5),
+        at(-3.5, -5.5),
+    ];
+    {
+        let _g = select_paint(hdc, Some(look.glyph), None);
+        // SAFETY: live DC with a brush and null pen selected.
+        unsafe {
+            let _ = Polygon(hdc, &body);
+        }
+    }
+    let needle = [at(0.0, 2.5), at(0.0, 7.0)];
+    let _g = select_paint(hdc, None, Some((look.glyph, stroke(m))));
+    // SAFETY: live DC with an owned pen selected.
+    unsafe {
+        let _ = Polyline(hdc, &needle);
+    }
 }
 
 /// Circle outline with its left half filled.

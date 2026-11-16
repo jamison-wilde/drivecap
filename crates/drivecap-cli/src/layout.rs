@@ -76,6 +76,8 @@ impl Metrics {
 /// Header icon buttons, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderButton {
+    /// Keeps the card on screen until unpinned.
+    Pin,
     SnoozeAll,
     Opacity,
     Settings,
@@ -106,7 +108,7 @@ pub struct CardLayout {
     pub dot: Rect,
     /// Title text box (full header height; width clipped to the space left).
     pub title: Rect,
-    pub buttons: [(HeaderButton, Rect); 4],
+    pub buttons: [(HeaderButton, Rect); 5],
     pub rows: Vec<RowLayout>,
 }
 
@@ -168,6 +170,7 @@ pub fn compute(view: &SurfaceView, m: &Metrics, tm: &dyn TextMeasure) -> CardLay
     let dot = centred(m.px(DOT), m.px(DOT), grip.right() + m.px(HEADER_GAP));
 
     let order = [
+        HeaderButton::Pin,
         HeaderButton::SnoozeAll,
         HeaderButton::Opacity,
         HeaderButton::Settings,
@@ -176,7 +179,7 @@ pub fn compute(view: &SurfaceView, m: &Metrics, tm: &dyn TextMeasure) -> CardLay
     let (bw, gap) = (m.px(BUTTON), m.px(BUTTON_GAP));
     let last_right = card.right() - m.px(HEADER_PAD_R);
     let buttons = order.map(|b| {
-        let from_right = 3 - b as i32;
+        let from_right = HeaderButton::Chevron as i32 - b as i32;
         let x = last_right - bw - from_right * (bw + gap);
         (b, centred(bw, bw, x))
     });
@@ -333,6 +336,7 @@ mod tests {
             title: "Disk space".into(),
             dot: Dot::Warning,
             snooze_all_active: false,
+            pinned: false,
             rows,
             halo: false,
             mode: Mode::Expanded,
@@ -422,6 +426,7 @@ mod tests {
         assert_eq!(
             order,
             [
+                HeaderButton::Pin,
                 HeaderButton::SnoozeAll,
                 HeaderButton::Opacity,
                 HeaderButton::Settings,
@@ -465,6 +470,8 @@ mod tests {
             let (x, y) = mid(*r);
             assert_eq!(hit_test(&l, x, y), Hit::Button(*b));
         }
+        let (px, py) = mid(btn(&l, HeaderButton::Pin));
+        assert_eq!(hit_test(&l, px, py), Hit::Button(HeaderButton::Pin));
         let (tx, ty) = mid(l.title);
         assert_eq!(hit_test(&l, tx, ty), Hit::HeaderEmpty);
         let (sx, sy) = mid(l.rows[1].snooze);
@@ -500,7 +507,7 @@ mod tests {
         let mut v = three_rows();
         v.title = "x".repeat(200);
         let l = lay(&v, 100);
-        assert_eq!(l.title.right() + 6, btn(&l, HeaderButton::SnoozeAll).x);
+        assert_eq!(l.title.right() + 6, btn(&l, HeaderButton::Pin).x);
     }
 
     #[test]
