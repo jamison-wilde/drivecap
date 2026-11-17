@@ -15,9 +15,12 @@ pub(super) struct FakeVol {
 pub(super) struct FakeApi {
     pub(super) vols: Vec<FakeVol>,
     pub(super) remote_letters: Vec<String>,
-    /// (link path, final target): junctions and symlinks.
+    /// (link path, absolute target): junctions and symlinks, matched on
+    /// the exact path. Folder mount points need no entry: they read as a
+    /// link to their volume's GUID path, as on Windows.
     pub(super) links: Vec<(String, String)>,
-    pub(super) final_path_calls: std::cell::Cell<usize>,
+    /// Reparse points whose data cannot be read.
+    pub(super) unreadable: Vec<String>,
 }
 
 /// `\\?\Volume{g}\`.
@@ -47,6 +50,12 @@ impl FakeApi {
             .iter()
             .find(|v| v.guid == mount || v.paths.iter().any(|p| p.eq_ignore_ascii_case(mount)))
     }
+
+    fn is_network(&self, path: &str) -> bool {
+        network_path(path).is_some()
+            || drive_letter_prefix(path)
+                .is_some_and(|l| self.remote_letters.contains(&format!("{l}:\\")))
+    }
 }
 
 impl VolumeApi for FakeApi {
@@ -71,6 +80,10 @@ impl VolumeApi for FakeApi {
         self.by_mount(mount).map(|v| v.guid.clone())
     }
     fn volume_path_name(&self, path: &str) -> Option<String> {
+        assert!(
+            !self.is_network(path),
+            "walked network path {path}: would stall"
+        );
         let probe = format!("{}\\", path.trim_end_matches('\\')).to_lowercase();
         self.vols
             .iter()
@@ -79,19 +92,25 @@ impl VolumeApi for FakeApi {
             .max_by_key(|p| p.len())
             .cloned()
     }
-    fn final_path(&self, path: &str) -> Option<String> {
-        self.final_path_calls.set(self.final_path_calls.get() + 1);
-        let resolved = self
-            .links
-            .iter()
-            .find(|(from, _)| path.to_lowercase().starts_with(&from.to_lowercase()))
-            .map_or(path.to_string(), |(from, to)| {
-                format!("{to}{}", &path[from.len()..])
-            });
-        Some(match network_path(&resolved) {
-            Some(unc) => format!(r"\\?\UNC\{}", &unc[2..]),
-            None => format!(r"\\?\{resolved}"),
-        })
+    fn read_link(&self, path: &str) -> Link {
+        assert!(
+            !self.is_network(path),
+            "opened network path {path}: would stall"
+        );
+        let eq = |p: &str| p.eq_ignore_ascii_case(path);
+        if let Some((_, to)) = self.links.iter().find(|(from, _)| eq(from)) {
+            return Link::To(to.clone());
+        }
+        if self.unreadable.iter().any(|p| eq(p)) {
+            return Link::Unreadable;
+        }
+        let folder = format!("{path}\\");
+        let mounted = self.vols.iter().find(|v| {
+            v.paths
+                .iter()
+                .any(|p| drive_root_letter(p).is_none() && p.eq_ignore_ascii_case(&folder))
+        });
+        mounted.map_or(Link::None, |v| Link::To(v.guid.clone()))
     }
     fn bus(&self, device: &str) -> Bus {
         let by_letter = device

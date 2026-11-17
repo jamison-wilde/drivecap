@@ -18,23 +18,27 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    BusTypeUsb, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW,
-    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetFinalPathNameByHandleW,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, VOLUME_NAME_DOS,
+    BusTypeUsb, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, GetVolumePathNamesForVolumeNameW, INVALID_FILE_ATTRIBUTES,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, OPEN_EXISTING,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    FSCTL_GET_REPARSE_POINT, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 use windows_core::PCWSTR;
 
 use crate::config::{Config, VolumeId};
+
+mod links;
+use links::{Link, Walk, follow_links, read_link, volume_guid_prefix};
 
 /// `GetDriveTypeW` result for removable media (USB sticks, card readers).
 pub const DRIVE_REMOVABLE: u32 = 2;
@@ -68,7 +72,8 @@ pub enum Bus {
 pub struct VolumeInfo {
     pub id: VolumeId,
     pub kind: VolumeKind,
-    /// Path handed to [`query_free`] (`C:\`, `C:\mnt\data\`, `\\nas\builds`).
+    /// Path handed to [`query_free`]: `C:\` for a lettered volume, the
+    /// GUID path `\\?\Volume{…}\` for any other local one, `\\nas\builds`.
     pub root: String,
     /// `"C:"`, or `""` for mount points and network folders.
     pub letter: String,
@@ -252,10 +257,9 @@ trait VolumeApi {
     /// The mount point holding `path`, by walking its components; links
     /// in the path are not followed.
     fn volume_path_name(&self, path: &str) -> Option<String>;
-    /// `path` with every junction, symlink and mount resolved, in DOS
-    /// form (`\\?\C:\dev\x`, `\\?\UNC\srv\share`); `None` when it cannot
-    /// be opened (missing path, no DOS name).
-    fn final_path(&self, path: &str) -> Option<String>;
+    /// `path`'s own reparse data, read without following it. Never called
+    /// on a network path (it would stall on a dead share).
+    fn read_link(&self, path: &str) -> Link;
     /// Storage bus behind `\\.\C:` or a GUID path without trailing `\`.
     fn bus(&self, device: &str) -> Bus;
 }
@@ -294,7 +298,8 @@ fn connected_with(api: &dyn VolumeApi) -> Vec<RawVolume> {
 }
 
 /// [`VolumeSource::resolve_path`]: network forms first (never touched),
-/// then the volume that finally holds the path, links followed.
+/// then the volume that finally holds the path, links followed by reading
+/// their reparse data ([`follow_links`]), never by opening their target.
 fn resolve_with(api: &dyn VolumeApi, configured: &str) -> Option<RawVolume> {
     // `\\?\Z:\…` must reach the mapped-drive check below as `Z:\…`.
     let stripped = strip_device_prefix(configured);
@@ -309,30 +314,42 @@ fn resolve_with(api: &dyn VolumeApi, configured: &str) -> Option<RawVolume> {
     {
         return Some(network_raw(path));
     }
-    // A junction or symlink counts against its target's volume.
-    let target = api.final_path(path).map(|p| strip_device_prefix(&p));
-    if let Some(unc) = target.as_deref().and_then(network_path) {
-        return Some(network_raw(&unc));
-    }
-    let at = target.as_deref().unwrap_or(path);
-    let Some(mount) = api.volume_path_name(at) else {
-        log::warn!("volumes: cannot resolve extra path {path}");
-        return None;
+    let mut vol = match follow_links(api, path) {
+        // Keyed by the link: the probe worker follows it off the UI thread.
+        Walk::Network => network_raw(path),
+        Walk::Local(at) => local_at(api, &at)?,
+        Walk::Unresolved => local_at(api, path)?,
     };
-    if api.drive_type(&mount) == DRIVE_REMOTE {
-        return Some(network_raw(path));
-    }
-    let guid = api.volume_guid(&mount)?;
-    let paths = api.mount_paths(&guid);
-    let primary = primary_mount(&paths).unwrap_or(&mount).clone();
-    let mut vol = local_volume(api, guid, &primary)?;
     vol.label = configured.to_string();
     Some(vol)
+}
+
+/// The local volume holding `at`, a path with no links left to follow
+/// (or one that is to be taken at face value).
+fn local_at(api: &dyn VolumeApi, at: &str) -> Option<RawVolume> {
+    let guid = match volume_guid_prefix(at) {
+        Some(guid) => guid,
+        None => {
+            let Some(mount) = api.volume_path_name(at) else {
+                log::warn!("volumes: cannot resolve extra path {at}");
+                return None;
+            };
+            if api.drive_type(&mount) == DRIVE_REMOTE {
+                return Some(network_raw(at));
+            }
+            api.volume_guid(&mount)?
+        }
+    };
+    let paths = api.mount_paths(&guid);
+    let primary = primary_mount(&paths).unwrap_or(&guid).clone();
+    local_volume(api, guid, &primary)
 }
 
 /// The fixed or removable volume `guid`, mounted at `primary`, or `None`
 /// for other drive types and volumes [`skip_reason`] rejects. Call
 /// [`suppress_critical_error_dialogs`] first so empty slots fail quietly.
+/// A lettered volume is polled at its root; any other by its GUID path, so
+/// a removed folder mount reads as unavailable, never as its host drive.
 fn local_volume(api: &dyn VolumeApi, guid: String, primary: &str) -> Option<RawVolume> {
     let dtype = api.drive_type(primary);
     if dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE {
@@ -355,9 +372,13 @@ fn local_volume(api: &dyn VolumeApi, guid: String, primary: &str) -> Option<RawV
             folder_label(primary, &name),
         ),
     };
+    let root = match letter {
+        Some(_) => primary.to_string(),
+        None => guid.clone(),
+    };
     Some(RawVolume {
         id: VolumeId(guid),
-        root: primary.to_string(),
+        root,
         letter: letter.map(|l| format!("{l}:")).unwrap_or_default(),
         label,
         drive_type: dtype,
@@ -387,9 +408,10 @@ fn folder_label(mount: &str, name: &str) -> String {
     }
 }
 
-/// Sort key: lettered volumes by letter, then folder mounts by path.
+/// Sort key: lettered volumes by letter, then folder mounts by path (their
+/// label; their root is a GUID path).
 fn mount_order(r: &RawVolume) -> (bool, &str, &str) {
-    (r.letter.is_empty(), &r.letter, &r.root)
+    (r.letter.is_empty(), &r.letter, &r.label)
 }
 
 /// Why a fixed or removable volume whose volume-info query returned
@@ -434,8 +456,8 @@ impl VolumeApi for Win32Api {
     fn volume_path_name(&self, path: &str) -> Option<String> {
         volume_path_name(path)
     }
-    fn final_path(&self, path: &str) -> Option<String> {
-        final_path(path)
+    fn read_link(&self, path: &str) -> Link {
+        read_link(path)
     }
     fn bus(&self, device: &str) -> Bus {
         bus_type(device)
@@ -487,43 +509,6 @@ fn mount_paths(guid: &str) -> Vec<String> {
         .take_while(|s| !s.is_empty())
         .map(String::from_utf16_lossy)
         .collect()
-}
-
-/// `path` with links resolved (see [`VolumeApi::final_path`]). Opened
-/// with no access rights and backup semantics so directories open too.
-fn final_path(path: &str) -> Option<String> {
-    let w = wide(path);
-    // SAFETY: `w` is NUL-terminated; the handle is closed below.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(w.as_ptr()),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
-    };
-    let handle = match handle {
-        Ok(h) => h,
-        Err(e) => {
-            log::debug!("volumes: open {path} failed: {e}");
-            return None;
-        }
-    };
-    let mut buf = [0u16; 1024];
-    // SAFETY: `handle` is live; `buf` is a valid writable slice.
-    let n = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_DOS) } as usize;
-    // SAFETY: `handle` came from a successful CreateFileW and is closed once.
-    if let Err(e) = unsafe { CloseHandle(handle) } {
-        log::debug!("volumes: close {path} failed: {e}");
-    }
-    if n == 0 || n >= buf.len() {
-        log::debug!("volumes: no final path for {path}");
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -909,22 +894,33 @@ mod tests {
         assert_eq!(skip_reason(DRIVE_FIXED, Some("")), None);
         assert_eq!(skip_reason(DRIVE_REMOVABLE, Some("Stick")), None);
     }
+
     #[test]
     fn folder_mounted_volume_is_listed_with_its_path_as_label() {
         let connected = connected_with(&c_and_dev());
         assert_eq!(connected.len(), 2);
         let dev = &connected[1];
         assert_eq!(dev.id, VolumeId(guid("d")));
-        assert_eq!((dev.letter.as_str(), dev.root.as_str()), ("", r"C:\dev\"));
+        assert_eq!(dev.letter, "");
         assert_eq!(dev.label, r"C:\dev");
+    }
+
+    #[test]
+    fn folder_mounted_volume_is_polled_by_its_guid_path() {
+        let dev = &connected_with(&c_and_dev())[1];
+        assert_eq!(
+            dev.root,
+            guid("d"),
+            "a removed mount must not read the host drive"
+        );
     }
 
     #[test]
     fn folder_mounted_internal_volume_is_watched_by_default() {
         let connected = connected_with(&c_and_dev());
         let out = select(&connected, &[], &Config::default());
-        let roots: Vec<&str> = out.iter().map(|v| v.root.as_str()).collect();
-        assert_eq!(roots, [r"C:\", r"C:\dev\"]);
+        let labels: Vec<&str> = out.iter().map(|v| v.label.as_str()).collect();
+        assert_eq!(labels, ["Windows", r"C:\dev"]);
     }
 
     #[test]
@@ -982,11 +978,21 @@ mod tests {
     }
 
     #[test]
+    fn extra_at_a_folder_alias_of_a_lettered_volume_collapses_into_it() {
+        let api = c_and_dev().vol("e", &[r"C:\mnt\e\", r"E:\"], "Data", Bus::Other);
+        let extra = resolve_with(&api, r"C:\mnt\e").expect("resolves");
+        assert_eq!(extra.id, VolumeId(guid("e")));
+        let out = select(&connected_with(&api), &[extra], &Config::default());
+        assert_eq!(letters(&out), ["C:", "E:", ""], "C:, E:, then C:\\dev");
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
     fn junction_resolves_to_the_target_volume() {
         let api = c_and_dev().link(r"C:\link", r"C:\dev\stuff");
         let vol = resolve_with(&api, r"C:\link").expect("resolves");
         assert_eq!(vol.id, VolumeId(guid("d")));
-        assert_eq!(vol.root, r"C:\dev\");
+        assert_eq!(vol.root, guid("d"));
         assert_eq!(vol.label, r"C:\link");
     }
 
@@ -998,23 +1004,68 @@ mod tests {
     }
 
     #[test]
-    fn symlink_to_a_share_resolves_to_a_network_volume() {
-        let api = c_and_dev().link(r"C:\share", r"\\nas\builds");
-        let vol = resolve_with(&api, r"C:\share").expect("resolves");
-        assert_eq!(vol.id, VolumeId(r"\\nas\builds".into()));
+    fn link_to_a_volume_without_a_mount_path_uses_its_guid() {
+        let api = c_and_dev()
+            .vol("x", &[], "Hidden", Bus::Other)
+            .link(r"C:\hidden", r"\\?\Volume{x}\data");
+        let vol = resolve_with(&api, r"C:\hidden").expect("resolves");
+        assert_eq!(vol.id, VolumeId(guid("x")));
+        assert_eq!(vol.root, guid("x"));
+    }
+
+    #[test]
+    fn symlink_to_a_share_is_a_network_volume_keyed_by_the_link() {
+        let api = c_and_dev().link(r"C:\Share", r"\\nas\builds");
+        let vol = resolve_with(&api, r"C:\Share").expect("resolves");
+        assert_eq!(vol.drive_type, DRIVE_REMOTE);
+        assert_eq!(vol.id, VolumeId(r"c:\share".into()));
+        assert_eq!(vol.root, r"c:\share", "the probe worker follows the link");
+        assert_eq!(vol.label, r"C:\Share");
+    }
+
+    #[test]
+    fn symlink_to_a_mapped_network_letter_is_a_network_volume() {
+        let mut api = c_and_dev().link(r"C:\z", r"Z:\builds");
+        api.remote_letters.push(r"Z:\".into());
+        let vol = resolve_with(&api, r"C:\z\out").expect("resolves");
         assert_eq!(vol.drive_type, DRIVE_REMOTE);
     }
 
     #[test]
-    fn mapped_and_unc_paths_never_open_the_path() {
+    fn chained_links_end_at_the_share() {
+        let api = c_and_dev()
+            .link(r"C:\a", r"C:\b")
+            .link(r"C:\b", r"\\nas\builds");
+        let vol = resolve_with(&api, r"C:\a").expect("resolves");
+        assert_eq!(vol.drive_type, DRIVE_REMOTE);
+    }
+
+    #[test]
+    fn link_loop_falls_back_to_the_links_own_volume() {
+        let api = c_and_dev().link(r"C:\a", r"C:\b").link(r"C:\b", r"C:\a");
+        let vol = resolve_with(&api, r"C:\a").expect("resolves");
+        assert_eq!(vol.id, VolumeId(guid("c")));
+        assert_eq!(vol.label, r"C:\a");
+    }
+
+    #[test]
+    fn unreadable_link_falls_back_to_its_own_volume() {
+        let mut api = c_and_dev();
+        api.unreadable.push(r"C:\odd".into());
+        let vol = resolve_with(&api, r"C:\odd\x").expect("resolves");
+        assert_eq!(vol.id, VolumeId(guid("c")));
+    }
+
+    #[test]
+    fn mapped_and_unc_paths_are_never_opened() {
         let mut api = c_and_dev();
         api.remote_letters.push(r"Z:\".into());
+        // The fake panics if a network path is walked or opened.
         assert_eq!(
             resolve_with(&api, r"Z:\builds").map(|v| v.drive_type),
             Some(DRIVE_REMOTE)
         );
         assert!(resolve_with(&api, r"\\nas\b").is_some());
-        assert_eq!(api.final_path_calls.get(), 0, "a dead share would stall");
     }
 
     #[test]
@@ -1029,7 +1080,7 @@ mod tests {
     fn win32_folder_mounts_resolve_to_their_own_row() {
         let vols = Win32Volumes.connected();
         for v in vols.iter().filter(|v| v.letter.is_empty()) {
-            let r = Win32Volumes.resolve_path(&v.root).expect("resolves");
+            let r = Win32Volumes.resolve_path(&v.label).expect("resolves");
             assert_eq!(r.id, v.id, "{} ({})", v.root, v.label);
             assert!(query_free(&v.root).is_some(), "{}", v.root);
             eprintln!("folder mount {} = {} {}", v.root, v.label, v.id.0);

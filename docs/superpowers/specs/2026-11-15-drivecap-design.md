@@ -49,8 +49,8 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 ### Volumes (decided)
 
 - **Default set:** internal fixed volumes. USB sticks **and USB HDDs** excluded (USB HDDs report `DRIVE_FIXED`; detect bus type via `IOCTL_STORAGE_QUERY_PROPERTY` → `BusTypeUsb`).
-- **Extra:** mount points (e.g. `C:\dev`) and network folders. A configured path that is not actually a separate volume collapses into its parent volume's row (no double counting). A junction or symlink resolves to its target's volume.
-- **Folder mounts:** a volume mounted only in a folder (no drive letter, e.g. `C:\dev`) is enumerated like a lettered one, labelled by its path, and follows the same default rules (internal fixed → watched). (User, 2026-11-16.)
+- **Extra:** mount points (e.g. `C:\dev`) and network folders. A configured path that is not actually a separate volume collapses into its parent volume's row (no double counting). A junction or symlink resolves to its target's volume by reading its reparse data, never by opening the target; a link to a share or mapped network drive becomes a network folder keyed by the link path and is probed on the worker.
+- **Folder mounts:** a volume mounted only in a folder (no drive letter, e.g. `C:\dev`) is enumerated like a lettered one, labelled by its path, and follows the same default rules (internal fixed → watched). It is polled by its GUID path, so a removed mount reads as unreachable rather than as the host drive; mounts appear and disappear with the 5-min rescan. (User, 2026-11-16.)
 - **Per-volume rules:** threshold / step / dire in GB, or `enabled: false`. GB only — % fails on both 4 TB and 128 GB drives.
 - **Keying:** by **volume GUID** (`\\?\Volume{…}\`, `GetVolumeNameForVolumeMountPointW`) so a rule follows a USB device across letters. GUID is per-machine (fine). Config stores the GUID plus a human label (`"E: SanDisk 64GB"`) for readability; match on GUID only. Network folders have no GUID → keyed by path. A UI/menu path to add a rule from a list of connected volumes (no GUID typing).
 
@@ -98,7 +98,7 @@ User chose **tray icon** (2026-11-15).
 
 - `Shell_NotifyIconW` icon, always present while drivecap runs. Glyph is drawn at runtime (small disk shape) coloured by the worst non-snoozed severity: `muted` healthy, `warning`, `dire-accent`; snoozed-all uses `muted` with a "Zz" mark. Tooltip: worst volume + free space (e.g. `Drivecap — C: 14.8 GB free`), or `Drivecap — all drives healthy`.
 - **Left-click:** shows the card in **expanded** mode (for that showing only) at full opacity: fade in 200 ms, hold 6 s, then normal hover/linger rules; stays while dire. Left-click again while shown hides it.
-- **Right-click:** the card's right-click menu minus row items (Snooze ▸ · Volumes ▸ · Font… · Edit config.json · Quit drivecap).
+- **Right-click:** the card's right-click menu minus row items (Snooze ▸ · Volumes ▸ · Font… · Edit config.json · Quit drivecap). Volumes ▸ includes folder-mounted volumes, listed by path. (User, 2026-11-16.)
 - Re-add the icon on the `TaskbarCreated` broadcast (Explorer restart).
 - Start Menu re-launch of a running instance signals the running one (single-instance guard) to behave like a tray left-click, then exits.
 

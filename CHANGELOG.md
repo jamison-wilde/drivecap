@@ -23,7 +23,7 @@ All notable changes to Drivecap are documented here. Format based on [Keep a Cha
 
 ### Fixed
 
-- A junction or symlink in `extraPaths` now reports the free space of the volume it points to (and shares that volume's row) instead of the volume the link itself sits on.
+- A junction or symlink in `extraPaths` now reports the free space of the volume it points to (and shares that volume's row) instead of the volume the link itself sits on. A link to a network share is treated as a network folder and checked in the background, so a dead share never freezes the card.
 
 ### Changed
 
