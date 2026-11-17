@@ -211,6 +211,18 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_tree_is_rejected() {
+        // Folder 1 names itself as parent: would collide with the root key
+        // and loop a tree walk.
+        let s = snap(1, Reason::Daily, 0, &[(r"C:\", None, 2), ("a", Some(1), 1)]);
+        let bytes = s.to_json().expect("ser");
+        assert!(matches!(
+            Snapshot::from_json(&bytes),
+            Err(SnapError::Json(_))
+        ));
+    }
+
+    #[test]
     fn reason_names_roundtrip() {
         for r in [Reason::Daily, Reason::Warning, Reason::Request] {
             assert_eq!(Reason::parse(r.as_str()), Some(r));

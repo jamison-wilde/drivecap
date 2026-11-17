@@ -20,6 +20,8 @@ use crate::snapshot::{Reason, SnapError, SnapMeta, Snapshot};
 pub const RETENTION_SECS: i64 = 56 * 86_400;
 /// Cap on the summed size of all stored snapshots.
 pub const STORE_CAP_BYTES: u64 = 250 * 1024 * 1024;
+/// Snapshots dated further than this into the future are deleted.
+pub const FUTURE_SLACK_SECS: i64 = 86_400;
 
 /// Where snapshots live.
 pub trait SnapStore {
@@ -37,13 +39,19 @@ pub trait SnapStore {
 
 /// Which of `metas` (any mix of volumes) retention deletes at `now_unix`.
 ///
-/// Drops everything at least [`RETENTION_SECS`] old; then, while the rest
+/// Drops everything at least [`RETENTION_SECS`] old, and anything dated
+/// more than [`FUTURE_SLACK_SECS`] after `now_unix` (taken under a wrong
+/// clock: it would otherwise never age out and would pose as the newest
+/// snapshot forever); then, while the rest
 /// exceeds [`STORE_CAP_BYTES`], the oldest dailies, then the oldest of the
 /// other snapshots. Each volume's newest snapshot survives the cap.
 pub fn retention_victims(metas: &[SnapMeta], now_unix: i64) -> Vec<SnapMeta> {
     let cutoff = now_unix.saturating_sub(RETENTION_SECS);
-    let (mut victims, mut rest): (Vec<SnapMeta>, Vec<SnapMeta>) =
-        metas.iter().cloned().partition(|m| m.taken_unix <= cutoff);
+    let future = now_unix.saturating_add(FUTURE_SLACK_SECS);
+    let (mut victims, mut rest): (Vec<SnapMeta>, Vec<SnapMeta>) = metas
+        .iter()
+        .cloned()
+        .partition(|m| m.taken_unix <= cutoff || m.taken_unix > future);
     let mut total: u64 = rest.iter().map(|m| m.bytes).sum();
     if total <= STORE_CAP_BYTES {
         return victims;
@@ -78,11 +86,32 @@ pub fn volume_dir_name(volume_id: &str) -> Result<String, SnapError> {
     Ok(hex.to_ascii_lowercase())
 }
 
-/// `<taken_unix>-<reason>.json` → its time and reason.
+/// `<taken_unix>-<reason>.json` → its time and reason; only names this
+/// store writes (canonical digits, lowercase reason) are accepted.
 fn parse_file_name(name: &str) -> Option<(i64, Reason)> {
     let stem = name.strip_suffix(".json")?;
     let (taken, reason) = stem.split_once('-')?;
-    Some((taken.parse().ok()?, Reason::parse(reason)?))
+    if taken.is_empty() || !taken.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = (taken.parse().ok()?, Reason::parse(reason)?);
+    (file_name(parsed.0, parsed.1) == name).then_some(parsed)
+}
+
+/// `<taken_unix>-<reason>.json.tmp`: a temp file this store writes.
+fn is_own_temp_name(name: &str) -> bool {
+    name.strip_suffix(TEMP_SUFFIX)
+        .is_some_and(|n| parse_file_name(n).is_some())
+}
+
+/// A real directory entry, not a symlink or junction (no-follow).
+fn is_real_dir(e: &fs::DirEntry) -> bool {
+    e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+}
+
+/// A real file entry, not a symlink (no-follow).
+fn is_real_file(e: &fs::DirEntry) -> bool {
+    e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink())
 }
 
 fn file_name(taken_unix: i64, reason: Reason) -> String {
@@ -111,7 +140,10 @@ impl FsStore {
             .flatten()
             .filter_map(|e| {
                 let (taken_unix, reason) = parse_file_name(e.file_name().to_str()?)?;
-                let md = e.metadata().ok().filter(fs::Metadata::is_file)?;
+                if !is_real_file(&e) {
+                    return None;
+                }
+                let md = e.metadata().ok()?;
                 Some((
                     e.path(),
                     SnapMeta {
@@ -127,13 +159,14 @@ impl FsStore {
         out
     }
 
-    /// Delete temp files left by an interrupted save.
+    /// Delete this store's own temp files left by an interrupted save
+    /// (nothing else, and never through a link).
     fn sweep_temps(dir: &Path) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().ends_with(TEMP_SUFFIX) {
+            if is_real_file(&e) && e.file_name().to_str().is_some_and(is_own_temp_name) {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -182,6 +215,13 @@ impl SnapStore for FsStore {
         let dir = self.volume_dir(&s.volume_id)?;
         let bytes = s.to_json()?;
         fs::create_dir_all(&dir)?;
+        // Never write through a symlink or junction planted in the store.
+        let t = fs::symlink_metadata(&dir)?.file_type();
+        if !t.is_dir() || t.is_symlink() {
+            return Err(SnapError::Io(std::io::Error::other(
+                "volume directory is not a plain directory",
+            )));
+        }
         let name = file_name(s.taken_unix, s.reason);
         let tmp = dir.join(format!("{name}{TEMP_SUFFIX}"));
         write_atomic(&tmp, &dir.join(&name), &bytes).map_err(|e| {
@@ -196,10 +236,13 @@ impl SnapStore for FsStore {
         };
         let mut files = Vec::new();
         for e in entries.flatten() {
-            let dir = e.path();
-            if !dir.is_dir() {
+            let ours = e.file_name().to_str().is_some_and(|n| {
+                n.len() == 32 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if !ours || !is_real_dir(&e) {
                 continue;
             }
+            let dir = e.path();
             Self::sweep_temps(&dir);
             // The directory name stands in for the volume id: it only
             // groups snapshots per volume here.
@@ -303,7 +346,10 @@ mod tests {
     /// A fresh directory under the repo's `tmp/`.
     fn scratch(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/snap-tests")
+            .join("..")
+            .join("..")
+            .join("tmp")
+            .join("snap-tests")
             .join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch dir");
@@ -377,12 +423,9 @@ mod tests {
                 .save(&snap(NOW - age * DAY, Reason::Warning, 1, &[]))
                 .expect("save");
         }
-        fs::write(
-            root.join(volume_dir_name(VOL).expect("guid"))
-                .join("stray.json.tmp"),
-            b"partial",
-        )
-        .expect("stray");
+        let vol_dir = root.join(volume_dir_name(VOL).expect("guid"));
+        fs::write(vol_dir.join(format!("{NOW}-daily.json.tmp")), b"partial").expect("stray");
+        fs::write(vol_dir.join("notes.tmp"), b"not ours").expect("foreign");
         assert_eq!(store.prune(NOW), 2);
         let ages: Vec<i64> = store
             .list(VOL)
@@ -390,11 +433,104 @@ mod tests {
             .map(|m| (NOW - m.taken_unix) / DAY)
             .collect();
         assert_eq!(ages, [55, 0]);
-        let names = fs::read_dir(root.join(volume_dir_name(VOL).expect("guid")))
+        let mut names: Vec<String> = fs::read_dir(&vol_dir)
             .expect("dir")
-            .count();
-        assert_eq!(names, 2, "stray temp file swept");
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                format!("{}-warning.json", NOW - 55 * DAY),
+                format!("{NOW}-warning.json"),
+                "notes.tmp".into()
+            ],
+            "our stray temp swept; a foreign .tmp left alone"
+        );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_drops_future_dated() {
+        let metas = vec![
+            SnapMeta {
+                taken_unix: NOW + 2 * DAY,
+                ..m("C", 0, Reason::Daily, 1)
+            },
+            SnapMeta {
+                taken_unix: NOW + 3_600,
+                ..m("C", 0, Reason::Request, 1)
+            },
+            m("C", 1, Reason::Daily, 1),
+        ];
+        assert_eq!(
+            retention_victims(&metas, NOW),
+            vec![metas[0].clone()],
+            "more than a day ahead: bad clock; an hour ahead is kept"
+        );
+    }
+
+    #[test]
+    fn only_strict_snapshot_names_are_listed() {
+        let root = scratch("strict");
+        let store = FsStore { root: root.clone() };
+        store.save(&snap(NOW, Reason::Daily, 1, &[])).expect("save");
+        let vol_dir = root.join(volume_dir_name(VOL).expect("guid"));
+        for odd in [
+            "0123-daily.json",
+            "+5-daily.json",
+            "5-Daily.json",
+            "x.json",
+            "-5-daily.json",
+        ] {
+            fs::write(vol_dir.join(odd), b"{}").expect("odd");
+        }
+        let metas = store.list(VOL);
+        assert_eq!(metas.len(), 1, "{metas:?}");
+        assert_eq!(metas[0].taken_unix, NOW);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A junction planted in the store must not turn the elevated prune
+    /// into a deleter elsewhere, nor let save write through it.
+    #[cfg(windows)]
+    #[test]
+    fn prune_and_save_never_follow_junctions() {
+        let root = scratch("junction");
+        let victim = scratch("junction-victim");
+        let store = FsStore {
+            root: root.join("store"),
+        };
+        fs::create_dir_all(&store.root).expect("store root");
+        let old = format!("{}-daily.json", NOW - 90 * DAY);
+        let tmp = format!("{NOW}-daily.json.tmp");
+        fs::write(victim.join(&old), b"{}").expect("victim file");
+        fs::write(victim.join(&tmp), b"x").expect("victim temp");
+        let link = store.root.join(volume_dir_name(VOL).expect("guid"));
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&victim)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("mklink /J unavailable; skipping");
+            return;
+        }
+        assert_eq!(store.prune(NOW), 0);
+        assert!(
+            victim.join(&old).is_file(),
+            "nothing deleted through the junction"
+        );
+        assert!(victim.join(&tmp).is_file());
+        assert!(
+            store.save(&snap(NOW, Reason::Daily, 1, &[])).is_err(),
+            "no write through it"
+        );
+        assert_eq!(fs::read_dir(&victim).expect("dir").count(), 2);
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(victim);
     }
 
     #[test]

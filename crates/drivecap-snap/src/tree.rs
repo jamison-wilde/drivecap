@@ -144,7 +144,9 @@ impl<'de> Deserialize<'de> for DirFlags {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirEntry {
-    /// Index of this entry in [`VolumeTree::dirs`] (the root is 0).
+    /// Index of this entry in [`VolumeTree::dirs`] (the root is 0). Not
+    /// stored: rebuilt from the position when a tree is deserialized.
+    #[serde(skip)]
     pub id: u32,
     /// Parent's id; `None` for the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,8 +178,12 @@ pub struct FileEntry {
 }
 
 /// A volume's aggregated, pruned folder tree.
+///
+/// Deserializing validates the shape — one root first, every other
+/// folder's parent earlier in the list — and rebuilds the ids, so code
+/// walking a loaded tree can rely on `parent < id`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "TreeRepr")]
 pub struct VolumeTree {
     /// Kept folders, parents before children; `dirs[i].id == i`.
     pub dirs: Vec<DirEntry>,
@@ -191,6 +197,44 @@ pub struct VolumeTree {
     pub unresolved_bytes: u64,
     /// Root subtree + metadata + other users + unresolved.
     pub total_allocated: u64,
+}
+
+/// [`VolumeTree`] as stored, before validation.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeRepr {
+    dirs: Vec<DirEntry>,
+    top_files: Vec<FileEntry>,
+    metadata_bytes: u64,
+    other_users_bytes: u64,
+    unresolved_bytes: u64,
+    total_allocated: u64,
+}
+
+impl TryFrom<TreeRepr> for VolumeTree {
+    type Error = String;
+
+    fn try_from(r: TreeRepr) -> Result<Self, String> {
+        let mut dirs = r.dirs;
+        for (i, d) in dirs.iter_mut().enumerate() {
+            let ok = match d.parent {
+                None => i == 0,
+                Some(p) => (p as usize) < i,
+            };
+            if !ok {
+                return Err(format!("folder {i} has an invalid parent {:?}", d.parent));
+            }
+            d.id = u32::try_from(i).map_err(|_| "too many folders".to_string())?;
+        }
+        Ok(VolumeTree {
+            dirs,
+            top_files: r.top_files,
+            metadata_bytes: r.metadata_bytes,
+            other_users_bytes: r.other_users_bytes,
+            unresolved_bytes: r.unresolved_bytes,
+            total_allocated: r.total_allocated,
+        })
+    }
 }
 
 /// `parent` joined with `name` by one `\`.
@@ -1149,6 +1193,60 @@ mod tests {
         assert!(flags(r"C:\dev\.worktrees\feat\target").is_empty());
         assert!(flags(r"C:\dev\repo").has_git_dir);
         assert!(flags(r"C:\dev\.worktrees").is_empty());
+    }
+
+    fn tree_json(dirs: &str) -> String {
+        format!(
+            r#"{{"dirs":{dirs},"topFiles":[],"metadataBytes":0,"otherUsersBytes":0,"unresolvedBytes":0,"totalAllocated":0}}"#
+        )
+    }
+
+    #[test]
+    fn ids_not_serialized_and_rebuilt_on_load() {
+        let t = build(
+            vec![root(), dir(30, ROOT_REF, "a"), dir(31, 30, "b")],
+            &keep_all(),
+        );
+        let json = serde_json::to_string(&t).expect("ser");
+        assert!(!json.contains("\"id\""), "{json}");
+        let back: VolumeTree = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, t);
+        assert_eq!(back.dirs[2].id, 2);
+    }
+
+    #[test]
+    fn bad_parent_indices_rejected() {
+        let d = |name: &str, parent: &str| {
+            format!(r#"{{"name":"{name}"{parent},"allocated":0,"files":0}}"#)
+        };
+        for (dirs, why) in [
+            (
+                format!("[{}]", d("r", r#","parent":0"#)),
+                "root with a parent",
+            ),
+            (format!("[{},{}]", d("r", ""), d("a", "")), "second root"),
+            (
+                format!("[{},{}]", d("r", ""), d("a", r#","parent":1"#)),
+                "self parent",
+            ),
+            (
+                format!(
+                    "[{},{},{}]",
+                    d("r", ""),
+                    d("a", r#","parent":2"#),
+                    d("b", r#","parent":0"#)
+                ),
+                "forward parent",
+            ),
+        ] {
+            assert!(
+                serde_json::from_str::<VolumeTree>(&tree_json(&dirs)).is_err(),
+                "{why}"
+            );
+        }
+        let ok = format!("[{},{}]", d("r", ""), d("a", r#","parent":0"#));
+        assert!(serde_json::from_str::<VolumeTree>(&tree_json(&ok)).is_ok());
+        assert!(serde_json::from_str::<VolumeTree>(&tree_json("[]")).is_ok());
     }
 
     #[test]

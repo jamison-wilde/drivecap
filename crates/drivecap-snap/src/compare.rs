@@ -1,8 +1,13 @@
-//! Comparing two snapshots: baseline choice, per-folder changes,
-//! unattributed remainder, and sparkline series.
+//! Comparing two snapshots: baseline choice, per-folder changes, the
+//! named buckets outside the tree, the unattributed remainder, and
+//! sparkline series.
 //!
 //! Sign convention: a positive delta is space consumed (a folder grew, or
 //! free space shrank).
+//!
+//! Folders are identified across snapshots by their root-relative key
+//! ([`ChangeRow::key`]: the path below the mount, lowercase, `""` for the
+//! root), so a changed drive letter or mount still matches.
 
 use std::collections::HashMap;
 
@@ -25,20 +30,39 @@ pub enum CompareTo {
     LastWeek,
 }
 
+/// What a [`ChangeRow`] measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowKind {
+    /// A folder kept in both snapshots with no compared subfolder: its
+    /// whole subtree.
+    Folder,
+    /// A folder kept in both snapshots that has compared subfolders: only
+    /// its remainder (files directly in it and subfolders too small to
+    /// keep). The UI labels it as such; its sparkline is the full subtree.
+    Remainder,
+    /// A folder kept now but not in the baseline (new, or below the size
+    /// floor then): its whole subtree, delta = size.
+    New,
+}
+
 /// One folder's change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRow {
     /// Full path in the latest snapshot.
     pub path: String,
-    /// Size in the latest snapshot: the whole subtree for a folder with no
-    /// compared subfolder, else the folder's remainder (its own files and
-    /// subfolders too small to keep).
+    /// Root-relative key, for [`series`] / [`series_many`].
+    pub key: String,
+    /// What `size` and `delta` cover.
+    pub kind: RowKind,
+    /// Size in the latest snapshot (see [`RowKind`]).
     pub size: u64,
     /// Growth in bytes (negative: shrank).
     pub delta: i64,
 }
 
-/// The result of [`compare`].
+/// The result of [`compare`]. Always adds up:
+/// `Σ rows.delta + smaller_changes + metadata_delta + other_users_delta +
+/// unresolved_delta + unattributed == −free_delta`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     /// Free-space change, base → latest (or → live when given). Negative:
@@ -46,12 +70,23 @@ pub struct Changes {
     pub free_delta: i64,
     /// Largest changes first, at most [`MAX_ROWS`].
     pub rows: Vec<ChangeRow>,
-    /// Consumed space not explained by `rows`:
-    /// `−free_delta − Σ rows.delta`.
+    /// Σ deltas of the folder changes past the first [`MAX_ROWS`].
+    pub smaller_changes: i64,
+    /// Change in NTFS metadata.
+    pub metadata_delta: i64,
+    /// Change in other users' profiles and bins.
+    pub other_users_delta: i64,
+    /// Change in records that could not be placed.
+    pub unresolved_delta: i64,
+    /// Consumed space nothing above explains (includes the latest
+    /// snapshot → live gap when live free space was given).
     pub unattributed: i64,
-    /// Whether the baseline was the snapshot asked for; [`compare`] sets
-    /// `true` and the caller copies [`pick_baseline`]'s flag in.
+    /// Whether the baseline is the snapshot asked for (from
+    /// [`pick_baseline`]).
     pub baseline_exact: bool,
+    /// When the baseline was taken; the UI shows it so an exact but old
+    /// baseline is still read honestly.
+    pub baseline_taken_unix: i64,
 }
 
 /// Choose the snapshot to compare `latest` to; `bool` = it is exactly the
@@ -106,7 +141,8 @@ fn diff(a: u64, b: u64) -> i64 {
     i64::try_from(d).unwrap_or(if d < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// Each folder's path below the root, lowercased (`""` for the root).
+/// Each folder's root-relative key (see the module docs), indexed by id.
+/// Relies on a loaded tree's `parent < id` (checked on deserialize).
 fn relative_keys(t: &VolumeTree) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(t.dirs.len());
     for d in &t.dirs {
@@ -120,66 +156,40 @@ fn relative_keys(t: &VolumeTree) -> Vec<String> {
     out
 }
 
-/// One row per matched folder (see [`compare`]): `(latest id, size,
-/// delta)`. `matched[i]` is latest folder `i`'s base index.
-fn change_rows(
-    base: &VolumeTree,
-    latest: &VolumeTree,
-    matched: &[Option<usize>],
-) -> Vec<(usize, u64, i64)> {
-    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); latest.dirs.len()];
-    for (i, d) in latest.dirs.iter().enumerate() {
-        if let Some(p) = d.parent.map(|p| p as usize)
-            && matched[i].is_some()
-            && matched.get(p).copied().flatten().is_some()
-        {
-            kids[p].push(i);
-        }
-    }
-    let mut rows = Vec::new();
-    let mut stack = match matched.first() {
-        Some(Some(_)) => vec![0usize],
-        _ => Vec::new(),
-    };
-    while let Some(i) = stack.pop() {
-        let Some(bi) = matched[i] else { continue };
-        let (mut l, mut b) = (latest.dirs[i].allocated, base.dirs[bi].allocated);
-        for &k in &kids[i] {
-            l = l.saturating_sub(latest.dirs[k].allocated);
-            b = b.saturating_sub(matched[k].map_or(0, |bk| base.dirs[bk].allocated));
-            stack.push(k);
-        }
-        rows.push((i, l, diff(l, b)));
-    }
-    rows
+/// A caller's key or relative path in [`relative_keys`] form.
+fn normalize_key(k: &str) -> String {
+    k.trim_matches('\\').to_lowercase()
 }
 
-/// Changes from `base` to `latest`, with `live_free` (current free bytes)
-/// folding the latest-snapshot-to-now gap into `unattributed`.
+/// Changes from `base` to `latest`. `live_free` (current free bytes) folds
+/// the latest-snapshot-to-now gap into `unattributed`; `baseline_exact` is
+/// [`pick_baseline`]'s flag, carried into the result.
 ///
-/// Folders are matched by path below the root (so a changed drive letter
-/// still matches). Rows sit at the deepest level both snapshots kept: each
-/// matched folder with no matched subfolder is a row; a matched folder
-/// with matched subfolders contributes its remainder. Together they
-/// partition the root, so with every row shown `unattributed` is exactly
-/// the change outside the tree (metadata, unresolved, live gap). Rows with
-/// no change are dropped; rows past [`MAX_ROWS`] fall into `unattributed`.
-pub fn compare(base: &Snapshot, latest: &Snapshot, live_free: Option<u64>) -> Changes {
+/// Rows (see [`RowKind`]) partition the latest root: matched folders with
+/// no matched subfolder, remainders of matched folders that have some, and
+/// new folders directly under a matched one. Rows with no change are
+/// dropped; past [`MAX_ROWS`] they are summed into `smaller_changes`.
+pub fn compare(
+    base: &Snapshot,
+    latest: &Snapshot,
+    live_free: Option<u64>,
+    baseline_exact: bool,
+) -> Changes {
     let base_keys: HashMap<String, usize> = relative_keys(&base.tree)
         .into_iter()
         .enumerate()
         .map(|(i, k)| (k, i))
         .collect();
-    let matched: Vec<Option<usize>> = relative_keys(&latest.tree)
-        .iter()
-        .map(|k| base_keys.get(k).copied())
-        .collect();
+    let keys = relative_keys(&latest.tree);
+    let matched: Vec<Option<usize>> = keys.iter().map(|k| base_keys.get(k).copied()).collect();
     let paths = latest.tree.paths();
     let mut rows: Vec<ChangeRow> = change_rows(&base.tree, &latest.tree, &matched)
         .into_iter()
-        .filter(|&(_, _, delta)| delta != 0)
-        .map(|(i, size, delta)| ChangeRow {
+        .filter(|&(_, _, _, delta)| delta != 0)
+        .map(|(i, kind, size, delta)| ChangeRow {
             path: paths[i].clone(),
+            key: keys[i].clone(),
+            kind,
             size,
             delta,
         })
@@ -190,25 +200,106 @@ pub fn compare(base: &Snapshot, latest: &Snapshot, live_free: Option<u64>) -> Ch
             .cmp(&a.delta.unsigned_abs())
             .then_with(|| a.path.cmp(&b.path))
     });
+    let sum = |rs: &[ChangeRow]| rs.iter().fold(0i64, |s, r| s.saturating_add(r.delta));
+    let smaller_changes = sum(rows.get(MAX_ROWS..).unwrap_or_default());
     rows.truncate(MAX_ROWS);
+    let (b, l) = (&base.tree, &latest.tree);
+    let metadata_delta = diff(l.metadata_bytes, b.metadata_bytes);
+    let other_users_delta = diff(l.other_users_bytes, b.other_users_bytes);
+    let unresolved_delta = diff(l.unresolved_bytes, b.unresolved_bytes);
     let free_delta = diff(live_free.unwrap_or(latest.volume_free), base.volume_free);
-    let explained = rows.iter().fold(0i64, |s, r| s.saturating_add(r.delta));
+    let unattributed = [
+        sum(&rows),
+        smaller_changes,
+        metadata_delta,
+        other_users_delta,
+        unresolved_delta,
+    ]
+    .iter()
+    .fold(free_delta.saturating_neg(), |u, x| u.saturating_sub(*x));
     Changes {
         free_delta,
-        unattributed: free_delta.saturating_neg().saturating_sub(explained),
         rows,
-        baseline_exact: true,
+        smaller_changes,
+        metadata_delta,
+        other_users_delta,
+        unresolved_delta,
+        unattributed,
+        baseline_exact,
+        baseline_taken_unix: base.taken_unix,
     }
 }
 
-/// `(taken_unix, subtree bytes)` of the folder at `path` (case-insensitive
-/// full path) for the last `days` UTC days ending on the newest
-/// snapshot's day: the latest snapshot of each day, oldest first. Days
-/// whose snapshot did not keep the folder are skipped.
-pub fn series(store: &dyn SnapStore, volume_id: &str, path: &str, days: u32) -> Vec<(i64, u64)> {
+/// Rows partitioning the latest root (see [`compare`]): `(latest id,
+/// kind, size, delta)`. `matched[i]` is latest folder `i`'s base index.
+fn change_rows(
+    base: &VolumeTree,
+    latest: &VolumeTree,
+    matched: &[Option<usize>],
+) -> Vec<(usize, RowKind, u64, i64)> {
+    let mut rows = Vec::new();
+    if !matches!(matched.first(), Some(Some(_))) {
+        return rows;
+    }
+    // Children (matched or new) of each matched folder.
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); latest.dirs.len()];
+    for (i, d) in latest.dirs.iter().enumerate() {
+        if let Some(p) = d.parent.map(|p| p as usize)
+            && p < i
+            && matched[p].is_some()
+        {
+            kids[p].push(i);
+        }
+    }
+    let mut stack = vec![0usize];
+    while let Some(i) = stack.pop() {
+        let Some(bi) = matched[i] else { continue };
+        let (mut l, mut b) = (latest.dirs[i].allocated, base.dirs[bi].allocated);
+        for &k in &kids[i] {
+            let size = latest.dirs[k].allocated;
+            l = l.saturating_sub(size);
+            match matched[k] {
+                Some(bk) => {
+                    b = b.saturating_sub(base.dirs[bk].allocated);
+                    stack.push(k);
+                }
+                None => rows.push((k, RowKind::New, size, diff(size, 0))),
+            }
+        }
+        let kind = if kids[i].is_empty() {
+            RowKind::Folder
+        } else {
+            RowKind::Remainder
+        };
+        rows.push((i, kind, l, diff(l, b)));
+    }
+    rows
+}
+
+/// [`series_many`] for one key.
+pub fn series(store: &dyn SnapStore, volume_id: &str, key: &str, days: u32) -> Vec<(i64, u64)> {
+    series_many(store, volume_id, &[key], days)
+        .remove(key)
+        .unwrap_or_default()
+}
+
+/// `(taken_unix, subtree bytes)` for each folder key (root-relative, as in
+/// [`ChangeRow::key`]; case-insensitive, surrounding `\` ignored) over the
+/// last `days` UTC days ending on the newest snapshot's day: the latest
+/// snapshot of each day, oldest first, each loaded once. A day whose
+/// snapshot did not keep a folder has no point for it. The map holds every
+/// requested key, as given.
+pub fn series_many(
+    store: &dyn SnapStore,
+    volume_id: &str,
+    keys: &[&str],
+    days: u32,
+) -> HashMap<String, Vec<(i64, u64)>> {
+    let mut out: HashMap<String, Vec<(i64, u64)>> =
+        keys.iter().map(|k| (k.to_string(), Vec::new())).collect();
     let metas = store.list(volume_id);
     let Some(last_day) = metas.iter().map(|m| m.taken_unix.div_euclid(DAY)).max() else {
-        return Vec::new();
+        return out;
     };
     let first_day = last_day - i64::from(days) + 1;
     let mut per_day: HashMap<i64, &SnapMeta> = HashMap::new();
@@ -224,19 +315,22 @@ pub fn series(store: &dyn SnapStore, volume_id: &str, path: &str, days: u32) -> 
     }
     let mut picked: Vec<&SnapMeta> = per_day.into_values().collect();
     picked.sort_by_key(|m| m.taken_unix);
-    let want = path.trim_end_matches('\\').to_lowercase();
-    picked
-        .into_iter()
-        .filter_map(|m| {
-            let s = store.load(m).ok()?;
-            let i = s
-                .tree
-                .paths()
-                .iter()
-                .position(|p| p.trim_end_matches('\\').to_lowercase() == want)?;
-            Some((m.taken_unix, s.tree.dirs[i].allocated))
-        })
-        .collect()
+    let wanted: Vec<(&str, String)> = keys.iter().map(|k| (*k, normalize_key(k))).collect();
+    for m in picked {
+        let Ok(s) = store.load(m) else { continue };
+        let ks = relative_keys(&s.tree);
+        let index: HashMap<&str, usize> = ks
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        for (orig, norm) in &wanted {
+            if let (Some(&i), Some(points)) = (index.get(norm.as_str()), out.get_mut(*orig)) {
+                points.push((m.taken_unix, s.tree.dirs[i].allocated));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -333,43 +427,77 @@ mod tests {
                 ("b", Some(0), 250),
                 ("c", Some(0), 100), // new: not in base
                 ("x", Some(1), 500),
+                ("d", Some(3), 40), // inside the new folder
             ],
         );
         (base, latest)
     }
 
-    fn row(path: &str, size: u64, delta: i64) -> ChangeRow {
+    fn row(path: &str, key: &str, kind: RowKind, size: u64, delta: i64) -> ChangeRow {
         ChangeRow {
             path: path.into(),
+            key: key.into(),
+            kind,
             size,
             delta,
         }
     }
 
+    fn total(c: &Changes) -> i64 {
+        c.rows.iter().map(|r| r.delta).sum::<i64>()
+            + c.smaller_changes
+            + c.metadata_delta
+            + c.other_users_delta
+            + c.unresolved_delta
+            + c.unattributed
+    }
+
     #[test]
     fn compare_rows_and_unattributed_add_up() {
         let (base, latest) = pair();
-        let c = compare(&base, &latest, None);
+        let c = compare(&base, &latest, None, true);
         assert_eq!(c.free_delta, -600);
         assert_eq!(
             c.rows,
             vec![
-                row(r"C:\a\x", 500, 300),
-                row(r"C:\", 350, 250), // root files + new, unmatched c
-                row(r"C:\b", 250, -50),
+                row(r"C:\a\x", r"a\x", RowKind::Folder, 500, 300),
+                row(r"C:\", "", RowKind::Remainder, 250, 150),
+                row(r"C:\c", "c", RowKind::New, 100, 100),
+                row(r"C:\b", "b", RowKind::Folder, 250, -50),
             ],
-            "C:\\a's remainder did not change, so no row"
+            "C:\\a's remainder did not change; C:\\c\\d is inside the new row"
         );
+        assert_eq!(c.smaller_changes, 0);
         assert_eq!(c.unattributed, 100);
-        let rows: i64 = c.rows.iter().map(|r| r.delta).sum();
-        assert_eq!(rows + c.unattributed, -c.free_delta);
+        assert_eq!(total(&c), -c.free_delta);
         assert!(c.baseline_exact);
+        assert_eq!(c.baseline_taken_unix, NOW - DAY);
+    }
+
+    #[test]
+    fn baseline_exact_is_carried_in() {
+        let (base, latest) = pair();
+        assert!(!compare(&base, &latest, None, false).baseline_exact);
+    }
+
+    #[test]
+    fn buckets_outside_the_tree_are_not_unattributed() {
+        let (base, mut latest) = pair();
+        latest.tree.metadata_bytes = 25; // base: 5
+        latest.tree.other_users_bytes = 40;
+        latest.tree.unresolved_bytes = 3;
+        let c = compare(&base, &latest, None, true);
+        assert_eq!(c.metadata_delta, 20);
+        assert_eq!(c.other_users_delta, 40);
+        assert_eq!(c.unresolved_delta, 3);
+        assert_eq!(c.unattributed, 37);
+        assert_eq!(total(&c), -c.free_delta);
     }
 
     #[test]
     fn live_free_gap_goes_to_unattributed() {
         let (base, latest) = pair();
-        let c = compare(&base, &latest, Some(4300));
+        let c = compare(&base, &latest, Some(4300), true);
         assert_eq!(c.free_delta, -700);
         assert_eq!(
             c.unattributed, 200,
@@ -381,8 +509,8 @@ mod tests {
     fn drive_letter_change_still_matches() {
         let (base, mut latest) = pair();
         latest.tree.dirs[0].name = r"E:\".into();
-        let c = compare(&base, &latest, None);
-        assert_eq!(c.rows[0], row(r"E:\a\x", 500, 300));
+        let c = compare(&base, &latest, None, true);
+        assert_eq!(c.rows[0], row(r"E:\a\x", r"a\x", RowKind::Folder, 500, 300));
     }
 
     #[test]
@@ -409,6 +537,7 @@ mod tests {
             &snap(NOW - DAY, Reason::Daily, 0, &b),
             &snap(NOW, Reason::Daily, 0, &l),
             None,
+            true,
         );
         assert_eq!(c.rows.len(), MAX_ROWS);
         assert_eq!(c.rows[0].delta, -59);
@@ -417,10 +546,13 @@ mod tests {
                 .windows(2)
                 .all(|w| w[0].delta.abs() >= w[1].delta.abs())
         );
+        let shown: i64 = c.rows.iter().map(|r| r.delta).sum();
+        assert_eq!(shown + c.smaller_changes, -30, "every change is somewhere");
+        assert_eq!(c.unattributed, 30, "free space unchanged");
+        assert_eq!(total(&c), -c.free_delta);
     }
 
-    #[test]
-    fn series_one_point_per_day() {
+    fn sparkline_store() -> (MemStore, i64) {
         let store = MemStore::new();
         let day0 = (NOW / DAY) * DAY;
         let tree = |a: u64| [(r"C:\", None, a + 1), ("a", Some(0), a)];
@@ -444,16 +576,43 @@ mod tests {
                 &[(r"C:\", None, 1)],
             ))
             .expect("save");
+        (store, day0)
+    }
+
+    #[test]
+    fn series_one_point_per_day() {
+        let (store, day0) = sparkline_store();
         assert_eq!(
-            series(&store, VOL, r"c:\A", 30),
+            series(&store, VOL, r"A", 30),
             vec![
                 (day0 + 20 * H, 20),
                 (day0 + DAY + 10 * H, 30),
                 (day0 + 3 * DAY + 9 * H, 40)
             ]
         );
-        assert!(series(&store, VOL, r"C:\a", 0).is_empty());
-        assert!(series(&store, "none", r"C:\a", 30).is_empty());
+        assert!(series(&store, VOL, "a", 0).is_empty());
+        assert!(series(&store, "none", "a", 30).is_empty());
+    }
+
+    #[test]
+    fn series_many_loads_each_day_once_and_keys_match_rows() {
+        let (store, day0) = sparkline_store();
+        let s = series_many(&store, VOL, &[r"\A\", "", "missing"], 30);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[r"\A\"].len(), 3);
+        assert_eq!(
+            s[""],
+            vec![
+                (day0 + 20 * H, 21),
+                (day0 + DAY + 10 * H, 31),
+                (day0 + 2 * DAY, 1),
+                (day0 + 3 * DAY + 9 * H, 41)
+            ]
+        );
+        assert!(s["missing"].is_empty());
+        let (base, latest) = pair();
+        let key = &compare(&base, &latest, None, true).rows[0].key;
+        assert_eq!(normalize_key(key), r"a\x", "row keys are series keys");
     }
 
     #[test]
@@ -462,6 +621,7 @@ mod tests {
             &snap(NOW - DAY, Reason::Daily, 100, &[]),
             &snap(NOW, Reason::Daily, 40, &[]),
             None,
+            true,
         );
         assert!(c.rows.is_empty());
         assert_eq!(c.unattributed, 60);
