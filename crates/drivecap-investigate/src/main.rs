@@ -22,6 +22,7 @@ mod app;
 mod changes;
 mod data;
 mod explorer;
+mod files;
 mod format;
 mod map;
 mod session;
@@ -67,9 +68,23 @@ struct Args {
     #[cfg(feature = "dev")]
     #[arg(long)]
     tab: Option<String>,
+    /// Developer builds only: force the theme (light, dark), for
+    /// screenshots.
+    #[cfg(feature = "dev")]
+    #[arg(long)]
+    theme: Option<String>,
 }
 
 impl Args {
+    /// A forced theme: `Some(dark)`.
+    fn forced_dark(&self) -> Option<bool> {
+        #[cfg(feature = "dev")]
+        if let Some(t) = &self.theme {
+            return Some(t == "dark");
+        }
+        None
+    }
+
     /// The tab to open on.
     fn tab(&self) -> app::Tab {
         #[cfg(feature = "dev")]
@@ -154,6 +169,7 @@ fn main() {
     let from_warning = args.from_warning;
     let first = args.volume.clone();
     let tab = args.tab();
+    let forced_dark = args.forced_dark();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Where did the space go? \u{2014} Drivecap")
@@ -191,7 +207,7 @@ fn main() {
             if let Err(e) = spawned {
                 log::error!("investigate: cannot start the worker: {e}");
             }
-            let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some(), tab);
+            let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some(), tab, forced_dark);
             // Open the asked-for volume, or the first supported one once
             // the list arrives (the worker handles an unknown id).
             let volume = first.unwrap_or_default();

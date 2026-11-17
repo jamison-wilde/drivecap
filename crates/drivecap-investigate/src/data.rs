@@ -10,8 +10,8 @@ use drivecap_snap::snapshot::{SnapError, SnapMeta, Snapshot};
 use drivecap_snap::store::SnapStore;
 
 use crate::changes::{self, COMPARE_CHOICES, Row, Segment};
-use crate::map;
 use crate::viewmodel::Note;
+use crate::{files, map};
 
 /// Sparkline length in days.
 pub const SERIES_DAYS: u32 = 30;
@@ -49,6 +49,8 @@ pub struct ViewData {
     pub keys: Vec<String>,
     /// Each folder's kept subfolders, largest first ([`map::children`]).
     pub kids: Vec<Vec<u32>>,
+    /// The largest files, tagged ([`files::file_rows`]).
+    pub files: Vec<files::FileRow>,
     /// Free bytes now (`None`: the query failed).
     pub live_free: Option<u64>,
     /// The honest label for this snapshot, if any.
@@ -74,12 +76,14 @@ pub fn relative_key(mount: &str, path: &str) -> String {
         .to_string()
 }
 
-/// Load `meta` from `store` and derive the view.
+/// Load `meta` from `store` and derive the view; `now_unix` dates the
+/// files' tags (installer age).
 pub fn load_view(
     store: &dyn SnapStore,
     meta: &SnapMeta,
     live_free: Option<u64>,
     note: Option<Note>,
+    now_unix: i64,
 ) -> Result<ViewData, SnapError> {
     let snap = store.load(meta)?;
     let tags = classify_tree(&snap.tree, &snap.mount);
@@ -112,6 +116,7 @@ pub fn load_view(
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let series = series_many(store, &meta.volume_id, &key_refs, SERIES_DAYS);
     let kids = map::children(&snap.tree);
+    let files = files::file_rows(&snap.tree, &tags, now_unix);
     Ok(ViewData {
         meta: meta.clone(),
         snap,
@@ -119,6 +124,7 @@ pub fn load_view(
         paths,
         keys,
         kids,
+        files,
         comparisons,
         series,
         live_free,
@@ -212,7 +218,7 @@ mod tests {
             .save(&snap(NOW, Reason::Request, 850, &tree(60), &[]))
             .unwrap();
         let latest = store.list(VOL).pop().unwrap();
-        let v = load_view(&store, &latest, Some(840), None).unwrap();
+        let v = load_view(&store, &latest, Some(840), None, NOW).unwrap();
         let w = v.comparison(CompareTo::LastWarning).unwrap();
         assert!(w.changes.baseline_exact);
         assert_eq!(w.changes.baseline_taken_unix, NOW - DAY / 2);
@@ -243,7 +249,7 @@ mod tests {
             ))
             .unwrap();
         let latest = store.list(VOL).pop().unwrap();
-        let v = load_view(&store, &latest, None, None).unwrap();
+        let v = load_view(&store, &latest, None, None, NOW).unwrap();
         assert!(v.comparisons.is_empty());
     }
 }

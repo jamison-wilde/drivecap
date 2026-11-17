@@ -6,9 +6,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use drivecap_snap::compare::CompareTo;
-use egui::{Align, Layout, RichText};
+use egui::RichText;
 
 use crate::data::ViewData;
+use crate::files::GroupBy;
 use crate::format;
 use crate::session::{Cmd, Msg, VolumeChoice};
 use crate::sys::local_offset;
@@ -45,8 +46,11 @@ pub struct App {
     compare_to: CompareTo,
     tab: Tab,
     map: ui::map::MapState,
+    group_by: GroupBy,
     theme: Theme,
     theme_checked: Instant,
+    /// A forced theme (dev builds' `--theme`), else the system's.
+    forced_dark: Option<bool>,
 }
 
 impl App {
@@ -57,8 +61,9 @@ impl App {
         msgs: Receiver<Msg>,
         from_warning: bool,
         tab: Tab,
+        forced_dark: Option<bool>,
     ) -> Self {
-        let theme = Theme::current();
+        let theme = forced_dark.map_or_else(Theme::current, Theme::new);
         cc.egui_ctx.set_visuals(theme.visuals());
         App {
             cmds,
@@ -77,8 +82,10 @@ impl App {
             },
             tab,
             map: ui::map::MapState::new(),
+            group_by: GroupBy::None,
             theme,
             theme_checked: Instant::now(),
+            forced_dark,
         }
     }
 
@@ -277,7 +284,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
-        if self.theme_checked.elapsed() >= THEME_POLL {
+        if self.forced_dark.is_none() && self.theme_checked.elapsed() >= THEME_POLL {
             self.theme_checked = Instant::now();
             let now_theme = Theme::current();
             if now_theme.dark != self.theme.dark {
@@ -312,9 +319,7 @@ impl eframe::App for App {
                     }
                     Tab::Map => ui::map::show(ui, &self.theme, d, &mut self.map),
                     Tab::Files => {
-                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                            ui.label(RichText::new("coming next").color(self.theme.muted));
-                        });
+                        ui::files::show(ui, &self.theme, d, &mut self.group_by, now);
                     }
                 },
                 _ => self.screen(ui),

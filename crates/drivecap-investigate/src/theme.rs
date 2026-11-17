@@ -29,8 +29,10 @@ pub struct Theme {
     pub accent: Color32,
     /// Growth (space consumed).
     pub grow: Color32,
-    /// Shrinkage (space freed).
+    /// Shrinkage (space freed), as text.
     pub shrink: Color32,
+    /// Shrinkage as a breakdown-bar fill (light enough for dark text).
+    pub shrink_fill: Color32,
     /// Unattributed and outside-the-tree boxes.
     pub grey: Color32,
     /// The warning colour (drive-health note).
@@ -76,6 +78,7 @@ impl Theme {
                 accent: hex(0x8AB4F8),
                 grow: hex(0xF28B82),
                 shrink: hex(0x81C995),
+                shrink_fill: hex(0x81C995),
                 grey: hex(0x9AA0A6),
                 warning: c(p.warning),
                 grow_ramp: [hex(0xF28B82), hex(0xFCAD70), hex(0xFDD663), hex(0xF6AEA9)],
@@ -101,6 +104,7 @@ impl Theme {
                 accent: hex(0x1A73E8),
                 grow: hex(0xC5221F),
                 shrink: hex(0x188038),
+                shrink_fill: hex(0x81C995),
                 grey: hex(0x9AA0A6),
                 warning: c(p.warning_text),
                 grow_ramp: [hex(0xEE675C), hex(0xFA903E), hex(0xFCC934), hex(0xF6AEA9)],

@@ -236,7 +236,7 @@ impl Worker<'_> {
 
     fn load(&mut self, meta: &SnapMeta, note: Option<Note>) {
         let live = self.env.live_free(&meta.volume_id);
-        match load_view(self.env.store(), meta, live, note) {
+        match load_view(self.env.store(), meta, live, note, self.env.now_unix()) {
             Ok(v) => (self.out)(Msg::Loaded(Box::new(v))),
             Err(e) => {
                 log::warn!("investigate: snapshot {} unreadable: {e}", meta.taken_unix);

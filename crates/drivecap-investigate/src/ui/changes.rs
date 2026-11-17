@@ -96,7 +96,7 @@ fn bar(ui: &mut Ui, theme: &Theme, segs: &[Segment]) {
                 grow_i += 1;
                 c
             }
-            SegKind::Shrink => theme.shrink,
+            SegKind::Shrink => theme.shrink_fill,
             SegKind::Unattributed => theme.grey,
         };
         ui.painter()
