@@ -7,14 +7,16 @@
 //!   within [`CROSSING_MIN_INTERVAL_MS`] gets no second snapshot, and no
 //!   volume gets more than [`CROSSING_BUDGET_PER_DAY`] warning snapshots in
 //!   any 24 h (a workload that frees and refills a level every cycle).
-//! - **Daily, at a quiet moment:** [`SnapshotScheduler::on_tick`] is due
-//!   once [`DAILY_INTERVAL_MS`] has passed since the last daily, the user
-//!   has been idle for [`QUIET_IDLE_MS`], and battery saver is off; after
-//!   [`DAILY_FORCE_MS`] it no longer waits for idle (battery saver still
-//!   defers it). The last daily comes from the store
-//!   ([`SnapshotScheduler::seed_last_daily`]), so a restart does not cost
-//!   an extra full read; nothing is due before that seed arrives. With no
-//!   stored daily (or an unreadable store) the first one is due at the
+//! - **Daily, at a quiet moment, per volume:** [`SnapshotScheduler::on_tick`]
+//!   returns the volumes whose last snapshot is at least
+//!   [`DAILY_INTERVAL_MS`] old, once the user has been idle for
+//!   [`QUIET_IDLE_MS`] and battery saver is off; after [`DAILY_FORCE_MS`] it
+//!   no longer waits for idle (battery saver still defers it). A snapshot
+//!   of any reason counts as that volume's daily: the stamps come from
+//!   the store ([`SnapshotScheduler::seed_last_snapshots`], at start and on
+//!   every survey), so a restart or a warning snapshot does not cost an
+//!   extra full read. Nothing is due before the first seed arrives. A
+//!   volume with no stored snapshot (or an unreadable store) is due at the
 //!   first quiet moment and forced 36 h after start.
 //! - **Failures:** [`SnapshotScheduler::on_failure`] lets each
 //!   [`FailureKind`] be logged at most once per [`FAILURE_LOG_INTERVAL_MS`].
@@ -66,9 +68,10 @@ pub enum FailureKind {
 pub struct SnapshotScheduler {
     /// When the scheduler started (the 36 h force before any daily).
     started: u64,
-    /// The store's newest daily has been read ([`Self::seed_last_daily`]).
+    /// The store has been surveyed once ([`Self::seed_last_snapshots`]).
     seeded: bool,
-    last_daily: Option<u64>,
+    /// Per volume, its last snapshot (stored, or requested as a daily).
+    last_daily: HashMap<VolumeId, u64>,
     /// Per volume, when its recent warning snapshots were requested.
     crossings: HashMap<VolumeId, Vec<u64>>,
     last_failure_log: HashMap<FailureKind, u64>,
@@ -91,7 +94,7 @@ impl SnapshotScheduler {
         Self {
             started: now,
             seeded: false,
-            last_daily: None,
+            last_daily: HashMap::new(),
             crossings: HashMap::new(),
             last_failure_log: HashMap::new(),
             volumes: Vec::new(),
@@ -104,12 +107,15 @@ impl SnapshotScheduler {
         self.volumes = volumes;
     }
 
-    /// The newest daily in the store (`None`: none, or the store could
-    /// not be read), capped at `now`. Never moves the last daily back.
-    pub fn seed_last_daily(&mut self, newest: Option<u64>, now: u64) {
+    /// Each volume's newest stored snapshot, any reason (none listed: no
+    /// snapshot, or the store could not be read), capped at `now`. Never
+    /// moves a volume's last daily back.
+    pub fn seed_last_snapshots(&mut self, newest: &[(VolumeId, u64)], now: u64) {
         self.seeded = true;
-        if let Some(t) = newest.map(|t| t.min(now)) {
-            self.last_daily = Some(self.last_daily.map_or(t, |d| d.max(t)));
+        for (v, t) in newest {
+            let t = (*t).min(now);
+            let last = self.last_daily.entry(v.clone()).or_insert(t);
+            *last = (*last).max(t);
         }
     }
 
@@ -142,36 +148,41 @@ impl SnapshotScheduler {
         true
     }
 
-    /// The periodic check: `Some(volumes)` when the daily snapshot is due
-    /// (see module docs). `idle_ms` is the time since the user's last
-    /// input. Nothing is due while no volume is eligible or before the
-    /// seed.
+    /// The periodic check: `Some(volumes)` with the volumes whose daily
+    /// is due (see module docs). `idle_ms` is the time since the user's
+    /// last input. Nothing is due before the first seed.
     pub fn on_tick(
         &mut self,
         now: u64,
         idle_ms: u64,
         on_battery_saver: bool,
     ) -> Option<Vec<VolumeId>> {
-        if on_battery_saver || self.volumes.is_empty() || !self.seeded {
+        if on_battery_saver || !self.seeded {
             return None;
         }
-        let since = match self.last_daily.as_mut() {
-            Some(t) => elapsed(t, now),
-            None => {
-                let started = elapsed(&mut self.started, now);
-                // Before the first daily: due at once, forced from start.
-                if idle_ms < QUIET_IDLE_MS && started < DAILY_FORCE_MS {
-                    return None;
+        let started = elapsed(&mut self.started, now);
+        let quiet = idle_ms >= QUIET_IDLE_MS;
+        let mut due = Vec::new();
+        for v in &self.volumes {
+            let is_due = match self.last_daily.get_mut(v) {
+                Some(t) => {
+                    let since = elapsed(t, now);
+                    (quiet && since >= DAILY_INTERVAL_MS) || since >= DAILY_FORCE_MS
                 }
-                DAILY_FORCE_MS
+                // Never snapshotted: due at once, forced from start.
+                None => quiet || started >= DAILY_FORCE_MS,
+            };
+            if is_due {
+                due.push(v.clone());
             }
-        };
-        let quiet = idle_ms >= QUIET_IDLE_MS && since >= DAILY_INTERVAL_MS;
-        if !quiet && since < DAILY_FORCE_MS {
+        }
+        if due.is_empty() {
             return None;
         }
-        self.last_daily = Some(now);
-        Some(self.volumes.clone())
+        for v in &due {
+            self.last_daily.insert(v.clone(), now);
+        }
+        Some(due)
     }
 
     /// A trigger failed: `true` if it should be logged (each kind at most
@@ -263,7 +274,7 @@ mod tests {
     fn sched() -> SnapshotScheduler {
         let mut s = SnapshotScheduler::new(T0);
         s.set_volumes(vec![vol("c"), vol("d")]);
-        s.seed_last_daily(None, T0);
+        s.seed_last_snapshots(&[], T0);
         s
     }
 
@@ -272,7 +283,7 @@ mod tests {
         let mut s = SnapshotScheduler::new(T0);
         s.set_volumes(vec![vol("c")]);
         assert_eq!(s.on_tick(T0 + DAILY_FORCE_MS, QUIET_IDLE_MS, false), None);
-        s.seed_last_daily(None, T0 + DAILY_FORCE_MS);
+        s.seed_last_snapshots(&[], T0 + DAILY_FORCE_MS);
         assert!(
             s.on_tick(T0 + DAILY_FORCE_MS, QUIET_IDLE_MS, false)
                 .is_some()
@@ -284,7 +295,7 @@ mod tests {
         let mut s = SnapshotScheduler::new(T0);
         s.set_volumes(vec![vol("c")]);
         let seed = T0 - 2 * HOUR_MS;
-        s.seed_last_daily(Some(seed), T0);
+        s.seed_last_snapshots(&[(vol("c"), seed)], T0);
         assert_eq!(s.on_tick(T0 + MIN, QUIET_IDLE_MS, false), None);
         let due = seed + DAILY_INTERVAL_MS;
         assert_eq!(s.on_tick(due - 1, QUIET_IDLE_MS, false), None);
@@ -295,7 +306,7 @@ mod tests {
     fn a_stored_daily_in_the_future_is_capped_at_now() {
         let mut s = SnapshotScheduler::new(T0);
         s.set_volumes(vec![vol("c")]);
-        s.seed_last_daily(Some(T0 + 400 * DAILY_INTERVAL_MS), T0);
+        s.seed_last_snapshots(&[(vol("c"), T0 + 400 * DAILY_INTERVAL_MS)], T0);
         assert!(
             s.on_tick(T0 + DAILY_INTERVAL_MS, QUIET_IDLE_MS, false)
                 .is_some()
@@ -306,8 +317,34 @@ mod tests {
     fn a_later_seed_never_moves_the_last_daily_back() {
         let mut s = sched();
         assert!(s.on_tick(T0, QUIET_IDLE_MS, false).is_some());
-        s.seed_last_daily(Some(T0 - 20 * HOUR_MS), T0 + MIN);
+        s.seed_last_snapshots(&[(vol("c"), T0 - 20 * HOUR_MS)], T0 + MIN);
         assert_eq!(s.on_tick(T0 + 2 * MIN, QUIET_IDLE_MS, false), None);
+    }
+
+    #[test]
+    fn a_recent_snapshot_covers_only_its_own_volume() {
+        let mut s = sched();
+        let recent = T0 - HOUR_MS;
+        s.seed_last_snapshots(&[(vol("c"), recent)], T0);
+        assert_eq!(s.on_tick(T0, QUIET_IDLE_MS, false), Some(vec![vol("d")]));
+        let due = recent + DAILY_INTERVAL_MS;
+        assert_eq!(s.on_tick(due - 1, QUIET_IDLE_MS, false), None);
+        assert_eq!(s.on_tick(due, QUIET_IDLE_MS, false), Some(vec![vol("c")]));
+    }
+
+    #[test]
+    fn a_new_snapshot_in_the_store_counts_as_the_daily() {
+        let mut s = sched();
+        assert!(s.on_tick(T0, QUIET_IDLE_MS, false).is_some());
+        // A warning snapshot of c 20 h later (seen by a later survey).
+        let warn = T0 + 20 * HOUR_MS;
+        s.seed_last_snapshots(&[(vol("c"), warn)], warn + MIN);
+        let day = T0 + DAILY_INTERVAL_MS;
+        assert_eq!(s.on_tick(day, QUIET_IDLE_MS, false), Some(vec![vol("d")]));
+        assert_eq!(
+            s.on_tick(warn + DAILY_INTERVAL_MS, QUIET_IDLE_MS, false),
+            Some(vec![vol("c")])
+        );
     }
 
     #[test]
@@ -401,7 +438,7 @@ mod tests {
     #[test]
     fn no_daily_without_eligible_volumes() {
         let mut s = SnapshotScheduler::new(T0);
-        s.seed_last_daily(None, T0);
+        s.seed_last_snapshots(&[], T0);
         assert_eq!(s.on_tick(T0 + MIN, QUIET_IDLE_MS, false), None);
         s.set_volumes(vec![vol("c")]);
         assert_eq!(

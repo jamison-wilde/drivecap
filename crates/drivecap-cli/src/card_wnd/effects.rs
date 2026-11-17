@@ -194,9 +194,7 @@ fn snapshot_events(st: &mut AppState) -> Vec<Effect> {
     for event in st.snapshots.drain(now) {
         let input = match event {
             TriggerEvent::Outcome(o) => Input::HelperResult(o),
-            TriggerEvent::Survey { ntfs, newest_daily } => {
-                Input::SnapshotSurvey { ntfs, newest_daily }
-            }
+            TriggerEvent::Survey { ntfs, newest } => Input::SnapshotSurvey { ntfs, newest },
         };
         fx.extend(feed(st, input));
     }

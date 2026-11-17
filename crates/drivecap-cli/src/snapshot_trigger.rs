@@ -18,9 +18,10 @@
 //! ([`merge_jobs`]) into one request file written with the next try.
 //!
 //! **Survey.** At start (and on [`SnapshotTrigger::survey`]) the worker
-//! lists the NTFS volumes and the newest stored daily snapshot among them
-//! (from the store's file names, no file opened), for the controller's
-//! eligibility and its first daily ([`TriggerEvent::Survey`]).
+//! lists the NTFS volumes and each one's newest stored snapshot of any
+//! reason (file names only, no file opened) for the controller's
+//! eligibility and daily schedule ([`TriggerEvent::Survey`]). It always
+//! reports, even when the enumeration or the listing panics.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -57,10 +58,12 @@ pub type ListSnapshots = Box<dyn Fn(&VolumeId) -> Vec<SnapMeta> + Send>;
 pub enum TriggerEvent {
     /// How a trigger went.
     Outcome(HelperOutcome),
-    /// The snapshottable volumes and the newest stored daily (unix ms).
+    /// The snapshottable volumes (`None`: the enumeration failed) and each
+    /// one's newest stored snapshot of any reason (unix ms; volumes with
+    /// none, or an unreadable store, are left out).
     Survey {
-        ntfs: Vec<VolumeId>,
-        newest_daily: Option<u64>,
+        ntfs: Option<Vec<VolumeId>>,
+        newest: Vec<(VolumeId, u64)>,
     },
 }
 
@@ -203,7 +206,7 @@ impl SnapshotTrigger {
                     Work::Attempt { job, retry } => {
                         run_attempt(job, retry, &requests_dir, launcher.as_ref(), &known)
                     }
-                    Work::Survey => Some(Report::Event(survey(&known(), &list))),
+                    Work::Survey => Some(Report::Event(survey(&known, &list))),
                 }));
                 let report = match ran {
                     Ok(r) => r,
@@ -282,23 +285,35 @@ impl SnapshotTrigger {
     }
 }
 
-/// The NTFS volumes and the newest `Daily` snapshot stored for any of
-/// them (unix ms; `None` when there is none or the store is unreadable).
-fn survey(known: &[VolumeId], list: &dyn Fn(&VolumeId) -> Vec<SnapMeta>) -> TriggerEvent {
-    let newest_daily = known
-        .iter()
-        .flat_map(list)
-        .filter(|m| m.reason == Reason::Daily)
-        .map(|m| {
-            u64::try_from(m.taken_unix)
-                .unwrap_or(0)
-                .saturating_mul(1000)
-        })
-        .max();
-    TriggerEvent::Survey {
-        ntfs: known.to_vec(),
-        newest_daily,
+/// The NTFS volumes and each one's newest stored snapshot of any reason
+/// (unix ms). Always reports, so the daily can run whatever fails: an
+/// enumeration that panics gives `ntfs: None` (the controller keeps what
+/// it had), a listing that panics or fails gives no stamps.
+fn survey(
+    known: &dyn Fn() -> Vec<VolumeId>,
+    list: &dyn Fn(&VolumeId) -> Vec<SnapMeta>,
+) -> TriggerEvent {
+    let ntfs = std::panic::catch_unwind(AssertUnwindSafe(known)).ok();
+    if ntfs.is_none() {
+        log::error!("snapshot: volume enumeration panicked");
     }
+    let newest = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let vols = ntfs.as_deref().unwrap_or_default();
+        vols.iter()
+            .filter_map(|v| {
+                let t = list(v).iter().map(|m| m.taken_unix).max()?;
+                Some((
+                    v.clone(),
+                    u64::try_from(t).unwrap_or(0).saturating_mul(1000),
+                ))
+            })
+            .collect()
+    }))
+    .unwrap_or_else(|_| {
+        log::error!("snapshot: store listing panicked");
+        Vec::new()
+    });
+    TriggerEvent::Survey { ntfs, newest }
 }
 
 /// One attempt, synchronously. `None` when there is nothing to ask: no
@@ -557,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn survey_finds_the_newest_stored_daily() {
+    fn survey_finds_each_volumes_newest_snapshot_of_any_reason() {
         let meta = |v: &str, t: i64, reason| SnapMeta {
             volume_id: v.into(),
             taken_unix: t,
@@ -570,18 +585,38 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(
-            survey(&[vol(C), vol(D)], &list),
+            survey(&|| vec![vol(C), vol(D)], &list),
             TriggerEvent::Survey {
-                ntfs: vec![vol(C), vol(D)],
-                newest_daily: Some(300_000)
+                ntfs: Some(vec![vol(C), vol(D)]),
+                newest: vec![(vol(C), 900_000), (vol(D), 300_000)]
             }
         );
-        // Unreadable store (lists nothing): no seed.
+        // Unreadable store (lists nothing): no stamps.
         assert_eq!(
-            survey(&[vol(C)], &|_: &VolumeId| Vec::new()),
+            survey(&only_c, &|_: &VolumeId| Vec::new()),
             TriggerEvent::Survey {
-                ntfs: vec![vol(C)],
-                newest_daily: None
+                ntfs: Some(only_c()),
+                newest: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_panicking_survey_still_reports_one() {
+        let boom = |_: &VolumeId| -> Vec<SnapMeta> { panic!("store listing failed") };
+        assert_eq!(
+            survey(&only_c, &boom),
+            TriggerEvent::Survey {
+                ntfs: Some(only_c()),
+                newest: Vec::new()
+            }
+        );
+        let no_volumes = || -> Vec<VolumeId> { panic!("enumeration failed") };
+        assert_eq!(
+            survey(&no_volumes, &|_: &VolumeId| Vec::new()),
+            TriggerEvent::Survey {
+                ntfs: None,
+                newest: Vec::new()
             }
         );
     }
@@ -617,8 +652,8 @@ mod tests {
             t.drain(0),
             [
                 TriggerEvent::Survey {
-                    ntfs: only_c(),
-                    newest_daily: None
+                    ntfs: Some(only_c()),
+                    newest: Vec::new()
                 },
                 TriggerEvent::Outcome(HelperOutcome::Started {
                     last_run: LastRun::Ok

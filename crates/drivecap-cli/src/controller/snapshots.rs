@@ -59,17 +59,27 @@ impl Controller {
     }
 
     /// The trigger worker's survey: which volumes are NTFS, and the
-    /// newest daily in the store (seeds the daily schedule).
-    pub(super) fn survey(&mut self, ntfs: Vec<VolumeId>, newest_daily: Option<u64>, now: u64) {
-        self.ntfs = Some(ntfs);
+    /// newest snapshot of each in the store (seeds the daily schedule).
+    pub(super) fn survey(
+        &mut self,
+        ntfs: Option<Vec<VolumeId>>,
+        newest: &[(VolumeId, u64)],
+        now: u64,
+    ) {
+        if ntfs.is_some() {
+            self.ntfs = ntfs;
+        }
         self.snap.set_volumes(self.snapshot_volumes());
-        self.snap.seed_last_daily(newest_daily, now);
+        self.snap.seed_last_snapshots(newest, now);
     }
 
     /// A warning-level crossing (or dire entry) queues that volume's
     /// warning snapshot, whatever silences the card.
     pub(super) fn snapshot_on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
         let crossing = matches!(ev, AlertEvent::Crossing | AlertEvent::EnteredDire);
+        if crossing {
+            self.crossed_at.insert(id.clone(), now);
+        }
         if crossing
             && self.snapshot_volumes().contains(id)
             && !self.snap_crossed.contains(id)
@@ -147,7 +157,8 @@ impl Controller {
     }
 
     /// "Where did the space go?": the named volume if still watched, else
-    /// (`None`) the worst eligible one; `from_warning` when it is at risk.
+    /// (`None`) the worst eligible one; `from_warning` (its latest
+    /// crossing, unix seconds) when it is at risk.
     pub(super) fn investigate(&self, target: Option<VolumeId>, fx: &mut Vec<Effect>) {
         let vol = match &target {
             Some(id) => self.vols.get(id),
@@ -156,7 +167,11 @@ impl Controller {
         if let Some(v) = vol {
             fx.push(Effect::OpenInvestigate {
                 volume: v.info.id.clone(),
-                from_warning: v.alert.is_at_risk(),
+                from_warning: v
+                    .alert
+                    .is_at_risk()
+                    .then(|| self.crossed_at.get(&v.info.id).map(|t| t / 1000))
+                    .flatten(),
             });
         }
     }

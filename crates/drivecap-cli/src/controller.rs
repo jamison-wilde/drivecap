@@ -130,11 +130,12 @@ pub enum Input {
     },
     /// How a [`Effect::RequestSnapshot`] went (from the trigger worker).
     HelperResult(HelperOutcome),
-    /// The trigger worker's survey: the NTFS volumes, and the newest daily
-    /// snapshot in the store (unix ms; `None` if none or unreadable).
+    /// The trigger worker's survey: the NTFS volumes (`None`: unknown,
+    /// keep the last list), and each one's newest stored snapshot of any
+    /// reason (unix ms).
     SnapshotSurvey {
-        ntfs: Vec<VolumeId>,
-        newest_daily: Option<u64>,
+        ntfs: Option<Vec<VolumeId>>,
+        newest: Vec<(VolumeId, u64)>,
     },
     ConfigReloaded(Config),
     Cmd(Command),
@@ -203,11 +204,12 @@ pub enum Effect {
         volumes: Vec<VolumeId>,
         reason: Reason,
     },
-    /// Launch the investigate window for `volume`; `from_warning` when
-    /// the volume is at risk (the window uses its warning snapshot).
+    /// Launch the investigate window for `volume`; `from_warning` (unix
+    /// seconds of its latest crossing) when the volume is at risk: the
+    /// window shows the newest snapshot taken at or after it.
     OpenInvestigate {
         volume: VolumeId,
-        from_warning: bool,
+        from_warning: Option<u64>,
     },
     Quit,
 }
@@ -248,6 +250,8 @@ pub struct Controller {
     /// NTFS volumes per the trigger worker's survey (`None` until it
     /// arrives).
     ntfs: Option<Vec<VolumeId>>,
+    /// Per volume, when it last crossed a warning level (unix ms).
+    crossed_at: std::collections::HashMap<VolumeId, u64>,
 }
 
 impl Controller {
@@ -286,6 +290,7 @@ impl Controller {
             snap_crossed: Vec::new(),
             helper_status: None,
             ntfs: None,
+            crossed_at: std::collections::HashMap::new(),
         };
         c.last_view = c.view(now);
         c.last_alpha = c.alpha(now);
@@ -321,7 +326,7 @@ impl Controller {
                 self.activity(idle_ms, battery_saver, presenting, now, &mut fx);
             }
             Input::HelperResult(outcome) => self.helper_result(outcome, now),
-            Input::SnapshotSurvey { ntfs, newest_daily } => self.survey(ntfs, newest_daily, now),
+            Input::SnapshotSurvey { ntfs, newest } => self.survey(ntfs, &newest, now),
             // A second launch always means "show me": never hides.
             Input::Relaunched => self.show(ShowReason::Tray, now),
             Input::ConfigReloaded(cfg) => {

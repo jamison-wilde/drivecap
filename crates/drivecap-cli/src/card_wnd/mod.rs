@@ -128,7 +128,7 @@ enum WinOp {
     /// borrow like the shell calls).
     Investigate {
         volume: VolumeId,
-        from_warning: bool,
+        from_warning: Option<u64>,
     },
     Shell(shell::ShellOp),
     Popup(popups::PopupOp),

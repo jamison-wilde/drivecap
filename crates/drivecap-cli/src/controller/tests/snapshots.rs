@@ -46,15 +46,38 @@ fn idle(c: &mut Controller, idle_ms: u64, battery_saver: bool, now: u64) -> Vec<
     )
 }
 
-/// The trigger worker's survey: the NTFS volumes and the newest stored daily.
-fn survey(c: &mut Controller, ntfs: &[VolumeId], newest_daily: Option<u64>, now: u64) {
+/// The trigger worker's survey: the NTFS volumes and each one's newest
+/// stored snapshot (any reason).
+fn survey(c: &mut Controller, ntfs: &[VolumeId], newest: &[(VolumeId, u64)], now: u64) {
     c.handle(
         Input::SnapshotSurvey {
-            ntfs: ntfs.to_vec(),
-            newest_daily,
+            ntfs: Some(ntfs.to_vec()),
+            newest: newest.to_vec(),
         },
         now,
     );
+}
+
+/// `now` (unix ms) as the unix seconds `--from-warning` carries.
+fn secs(now: u64) -> Option<u64> {
+    Some(now / 1000)
+}
+
+#[test]
+fn a_survey_without_a_volume_list_still_seeds_the_daily() {
+    // The worker could not enumerate (or list the store): no NTFS list,
+    // no stamps. The daily must still be possible, the 36 h force too.
+    let mut c = ctl();
+    c.handle(
+        Input::SnapshotSurvey {
+            ntfs: None,
+            newest: Vec::new(),
+        },
+        T0,
+    );
+    let forced = T0 + crate::snapshot_sched::DAILY_FORCE_MS;
+    let fx = idle(&mut c, 0, false, forced);
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Daily)]);
 }
 
 #[test]
@@ -92,7 +115,7 @@ fn only_local_fixed_volumes_are_requested() {
         assert!(requests(&fx).is_empty());
     }
     let all = [nas_info().id, usb_info().id, c_id()];
-    survey(&mut c, &all, None, T0);
+    survey(&mut c, &all, &[], T0);
     let fx = idle(&mut c, QUIET_IDLE_MS, false, T0 + 1_000);
     assert_eq!(requests(&fx), [(vec![c_id()], Reason::Daily)]);
 }
@@ -105,7 +128,7 @@ fn quiet_moment_requests_the_daily_snapshot() {
         requests(&idle(&mut c, QUIET_IDLE_MS, false, T0)).is_empty(),
         "not before the store was read"
     );
-    survey(&mut c, &[c_id(), d_info().id], None, T0);
+    survey(&mut c, &[c_id(), d_info().id], &[], T0);
     assert!(requests(&idle(&mut c, 0, false, T0)).is_empty());
     assert!(requests(&idle(&mut c, QUIET_IDLE_MS, true, T0)).is_empty());
     let fx = idle(&mut c, QUIET_IDLE_MS, false, T0);
@@ -115,7 +138,7 @@ fn quiet_moment_requests_the_daily_snapshot() {
 #[test]
 fn daily_never_starts_while_presenting() {
     let mut c = ctl();
-    survey(&mut c, &[c_id()], None, T0);
+    survey(&mut c, &[c_id()], &[], T0);
     c.handle(Input::Presenting(true), T0);
     let forced = T0 + crate::snapshot_sched::DAILY_FORCE_MS;
     assert!(requests(&idle(&mut c, QUIET_IDLE_MS, false, forced)).is_empty());
@@ -135,7 +158,7 @@ fn daily_never_starts_while_presenting() {
 fn daily_after_restart_waits_for_the_stored_daily() {
     let mut c = ctl();
     let seed = T0 - 2 * 3_600_000;
-    survey(&mut c, &[c_id()], Some(seed), T0);
+    survey(&mut c, &[c_id()], &[(c_id(), seed)], T0);
     assert!(requests(&idle(&mut c, QUIET_IDLE_MS, false, T0 + 60_000)).is_empty());
     let due = seed + crate::snapshot_sched::DAILY_INTERVAL_MS;
     let fx = idle(&mut c, QUIET_IDLE_MS, false, due);
@@ -146,7 +169,7 @@ fn daily_after_restart_waits_for_the_stored_daily() {
 fn non_ntfs_volumes_get_no_snapshot() {
     let mut c = Controller::new(Config::default(), true, T0);
     scan(&mut c, vec![c_info("C:"), d_info()], T0);
-    survey(&mut c, &[c_id()], None, T0);
+    survey(&mut c, &[c_id()], &[], T0);
     let d = d_info().id;
     let fx = c.handle(
         Input::Sample {
@@ -164,7 +187,7 @@ fn non_ntfs_volumes_get_no_snapshot() {
 fn worst_volume_is_the_worst_snapshottable_one() {
     let mut c = Controller::new(Config::default(), true, T0);
     scan(&mut c, vec![nas_info(), c_info("C:")], T0);
-    survey(&mut c, &[c_id()], None, T0);
+    survey(&mut c, &[c_id()], &[], T0);
     let nas = nas_info().id;
     c.handle(
         Input::Sample {
@@ -178,7 +201,7 @@ fn worst_volume_is_the_worst_snapshottable_one() {
     let fx = cmd(&mut c, Command::Investigate(None), T0);
     assert!(fx.contains(&Effect::OpenInvestigate {
         volume: c_id(),
-        from_warning: true
+        from_warning: secs(T0)
     }));
     // Only a network folder watched: the entry is disabled, nothing opens.
     let mut c = Controller::new(Config::default(), true, T0);
@@ -198,13 +221,15 @@ fn investigate_opens_the_row_volume_from_its_warning() {
     let fx = cmd(&mut c, Command::Investigate(Some(c_id())), T0);
     assert!(fx.contains(&Effect::OpenInvestigate {
         volume: c_id(),
-        from_warning: false
+        from_warning: None
     }));
     sample(&mut c, 14.0, T0 + 1_000);
-    let fx = cmd(&mut c, Command::Investigate(Some(c_id())), T0 + 1_000);
+    // A deeper level later: the warning time is the latest crossing.
+    sample(&mut c, 9.0, T0 + 5_000);
+    let fx = cmd(&mut c, Command::Investigate(Some(c_id())), T0 + 6_000);
     assert!(fx.contains(&Effect::OpenInvestigate {
         volume: c_id(),
-        from_warning: true
+        from_warning: secs(T0 + 5_000)
     }));
 }
 
@@ -224,7 +249,7 @@ fn investigate_without_a_row_opens_the_worst_volume() {
     let fx = cmd(&mut c, Command::Investigate(None), T0);
     assert!(fx.contains(&Effect::OpenInvestigate {
         volume: d,
-        from_warning: true
+        from_warning: secs(T0)
     }));
     // Nothing watched: nothing to open.
     let mut empty = Controller::new(Config::default(), true, T0);

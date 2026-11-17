@@ -139,23 +139,25 @@ pub(super) fn run(hwnd: HWND, op: ShellOp) {
 const INVESTIGATE_EXE: &str = "drivecap-investigate.exe";
 
 /// The investigate window's exe (next to `current_exe`) and its argv:
-/// `--volume <volume GUID path> [--from-warning]`.
+/// `--volume <volume GUID path> [--from-warning <unix seconds>]`, the
+/// second when the volume is at risk, with the time of its latest
+/// crossing (the window shows the newest snapshot taken at or after it).
 fn investigate_command(
     current_exe: &Path,
     volume: &VolumeId,
-    from_warning: bool,
+    from_warning: Option<u64>,
 ) -> (PathBuf, Vec<String>) {
     let exe = current_exe.with_file_name(INVESTIGATE_EXE);
     let mut args = vec!["--volume".to_owned(), volume.0.clone()];
-    if from_warning {
-        args.push("--from-warning".to_owned());
+    if let Some(secs) = from_warning {
+        args.extend(["--from-warning".to_owned(), secs.to_string()]);
     }
     (exe, args)
 }
 
 /// `Effect::OpenInvestigate`: starts `drivecap-investigate.exe` as its own
 /// process (never waited for). A missing exe is logged, nothing more.
-pub(super) fn open_investigate(volume: &VolumeId, from_warning: bool) {
+pub(super) fn open_investigate(volume: &VolumeId, from_warning: Option<u64>) {
     let current = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -273,13 +275,21 @@ mod tests {
     fn investigate_runs_next_to_the_current_exe() {
         let exe = Path::new(r"C:\Program Files\Drivecap\drivecap.exe");
         let v = VolumeId(r"\\?\Volume{c}\".into());
-        let (path, args) = investigate_command(exe, &v, true);
+        let (path, args) = investigate_command(exe, &v, Some(1_800_000_123));
         assert_eq!(
             path,
             Path::new(r"C:\Program Files\Drivecap\drivecap-investigate.exe")
         );
-        assert_eq!(args, ["--volume", r"\\?\Volume{c}\", "--from-warning"]);
-        let (_, args) = investigate_command(exe, &v, false);
+        assert_eq!(
+            args,
+            [
+                "--volume",
+                r"\\?\Volume{c}\",
+                "--from-warning",
+                "1800000123"
+            ]
+        );
+        let (_, args) = investigate_command(exe, &v, None);
         assert_eq!(args, ["--volume", r"\\?\Volume{c}\"]);
     }
 
