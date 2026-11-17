@@ -1,6 +1,21 @@
-# Drivecap — session handoff (2026-11-15, v1 built)
+# Drivecap — session handoff (2026-11-17, investigate feature built, paused)
 
 Start here in a fresh session opened at `c:\dev\claude\drivecap`.
+
+## Current work: "Where did the space go?" (paused 2026-11-17 for the weekly limit)
+
+- Branch `feat/investigate` (51 commits off `main` 5ca359e): spec `docs/superpowers/specs/2026-11-16-drivecap-investigate-design.md`, plan `docs/superpowers/plans/2026-11-16-drivecap-investigate.md` — all 11 tasks done, every task review + final whole-branch review clean. Not merged, not pushed.
+- SDD ledger (rulings, parked minors): `.superpowers/sdd/2026-11-16-drivecap-investigate/progress.md`; final review `…/final-review.md`.
+- MSI `target/wix/drivecap-0.1.0-x64.msi` is per-machine (uninstall 0.1.0 first). User ran a first look; full live checklist still to finish — see the last checklist in the session (logged install `msiexec /i … /l*v tmp\install.log`, `install-task:` lines, `-VerifyOnly`, task-change denied, requests\ write-only, Refresh with no UAC, repair keeps history, tray tooltip, one Apps entry, uninstall cleanup).
+- Pending before merge: from the install log's `install-task: … owner` line, correct the README sentence (and the `main.wxs` install-task comment) about installs elevated with another account's credentials (review M-8).
+- Then: merge `feat/investigate` → `main` locally (no push), delete the SDD workspace.
+
+### Next steps (user feedback on the window, 2026-11-17)
+
+1. **Map is the default tab** (also covers "no snapshot to compare yet").
+2. **Treemap right-click menu**: Open in Explorer · Copy path. Remove double-click-opens-Explorer on treemap boxes.
+3. **Treemap single click** selects the folder and syncs/scrolls the size tree below to it — no drill-in. **Double click drills in**: the treemap and the size tree below take that folder as their root (breadcrumb to go back up).
+4. **Loading indicator** while a drilled-in view is being computed/laid out.
 
 ## What drivecap is
 
