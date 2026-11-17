@@ -20,8 +20,12 @@ use crate::snapshot::{Reason, SnapError, SnapMeta, Snapshot};
 pub const RETENTION_SECS: i64 = 56 * 86_400;
 /// Cap on the summed size of all stored snapshots.
 pub const STORE_CAP_BYTES: u64 = 250 * 1024 * 1024;
-/// Snapshots dated further than this into the future are deleted.
+/// Snapshots dated further than this into the future are deleted (when
+/// they are a minority; see [`retention_victims`]).
 pub const FUTURE_SLACK_SECS: i64 = 86_400;
+/// No real snapshot predates this build (2026-11-01T00:00:00Z): a clock
+/// earlier than it is wrong, and no time rule runs.
+pub const BUILD_FLOOR_UNIX: i64 = 1_793_491_200;
 
 /// Where snapshots live.
 pub trait SnapStore {
@@ -32,27 +36,120 @@ pub trait SnapStore {
     /// Store a snapshot, replacing one with the same volume, time and
     /// reason. Never leaves a partial file behind.
     fn save(&self, s: &Snapshot) -> Result<(), SnapError>;
-    /// Apply retention at `now_unix`; returns how many snapshots were
-    /// deleted.
-    fn prune(&self, now_unix: i64) -> usize;
+    /// Apply retention at `now_unix`: what was deleted, and any clock
+    /// problem that made retention hold back (log it).
+    fn prune(&self, now_unix: i64) -> PruneOutcome;
 }
 
 /// Which of `metas` (any mix of volumes) retention deletes at `now_unix`.
 ///
-/// Drops everything at least [`RETENTION_SECS`] old, and anything dated
-/// more than [`FUTURE_SLACK_SECS`] after `now_unix` (taken under a wrong
-/// clock: it would otherwise never age out and would pose as the newest
-/// snapshot forever); then, while the rest
-/// exceeds [`STORE_CAP_BYTES`], the oldest dailies, then the oldest of the
-/// other snapshots. Each volume's newest snapshot survives the cap.
-pub fn retention_victims(metas: &[SnapMeta], now_unix: i64) -> Vec<SnapMeta> {
+/// The time rules distrust the clock before acting on it, because one bad
+/// boot must not erase eight weeks of history:
+/// - with `now_unix` before [`BUILD_FLOOR_UNIX`] neither time rule runs;
+/// - per volume, snapshots dated more than [`FUTURE_SLACK_SECS`] after
+///   `now_unix` are deleted only when they are a strict minority of that
+///   volume's snapshots (else the clock is probably behind);
+/// - per volume, snapshots at least [`RETENTION_SECS`] old are deleted
+///   unless more than half of that volume's would go at once (the clock
+///   probably jumped forward).
+///
+/// Each skipped rule is reported in [`Retention::clock`]. Then, while the
+/// rest exceeds [`STORE_CAP_BYTES`], the oldest dailies go, then the
+/// oldest of the other snapshots; each volume's newest snapshot survives
+/// the cap.
+pub fn retention_victims(metas: &[SnapMeta], now_unix: i64) -> Retention {
+    let mut r = Retention::default();
+    let mut rest: Vec<SnapMeta> = Vec::new();
+    if now_unix < BUILD_FLOOR_UNIX {
+        r.clock.push(ClockWarning::BeforeBuildFloor);
+        rest = metas.to_vec();
+    } else {
+        let mut vols: Vec<&str> = metas.iter().map(|m| m.volume_id.as_str()).collect();
+        vols.sort_unstable();
+        vols.dedup();
+        for vol in vols {
+            let mine: Vec<&SnapMeta> = metas.iter().filter(|m| m.volume_id == vol).collect();
+            let (victims, kept) = apply_time_rules(&mine, now_unix, &mut r.clock);
+            r.victims.extend(victims);
+            rest.extend(kept);
+        }
+    }
+    r.victims.extend(cap_victims(rest));
+    r
+}
+
+/// One volume's age and future rules (see [`retention_victims`]):
+/// `(victims, kept)`.
+fn apply_time_rules(
+    mine: &[&SnapMeta],
+    now_unix: i64,
+    clock: &mut Vec<ClockWarning>,
+) -> (Vec<SnapMeta>, Vec<SnapMeta>) {
     let cutoff = now_unix.saturating_sub(RETENTION_SECS);
     let future = now_unix.saturating_add(FUTURE_SLACK_SECS);
-    let (mut victims, mut rest): (Vec<SnapMeta>, Vec<SnapMeta>) = metas
-        .iter()
-        .cloned()
-        .partition(|m| m.taken_unix <= cutoff || m.taken_unix > future);
+    let n = mine.len();
+    let n_future = mine.iter().filter(|m| m.taken_unix > future).count();
+    let n_aged = mine.iter().filter(|m| m.taken_unix <= cutoff).count();
+    let drop_future = n_future * 2 < n;
+    let drop_aged = n_aged * 2 <= n;
+    let volume_id = || mine.first().map_or(String::new(), |m| m.volume_id.clone());
+    if n_future > 0 && !drop_future {
+        clock.push(ClockWarning::MostlyFuture {
+            volume_id: volume_id(),
+        });
+    }
+    if n_aged > 0 && !drop_aged {
+        clock.push(ClockWarning::MostlyAged {
+            volume_id: volume_id(),
+        });
+    }
+    mine.iter().map(|m| (*m).clone()).partition(|m| {
+        (drop_future && m.taken_unix > future) || (drop_aged && m.taken_unix <= cutoff)
+    })
+}
+
+/// What retention decided at one `now`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Retention {
+    /// Snapshots to delete.
+    pub victims: Vec<SnapMeta>,
+    /// Time rules skipped because the clock looks wrong (log these).
+    pub clock: Vec<ClockWarning>,
+}
+
+/// Why retention distrusted the clock and skipped a time rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClockWarning {
+    /// `now` is before [`BUILD_FLOOR_UNIX`]: no age or future deletion.
+    BeforeBuildFloor,
+    /// Future-dated snapshots are not a strict minority of this volume's:
+    /// the clock is probably behind, so none were deleted as future.
+    MostlyFuture {
+        /// The volume (as listed; the store directory name for [`FsStore`]).
+        volume_id: String,
+    },
+    /// More than half of this volume's snapshots would age out at once:
+    /// the clock probably jumped forward, so none were deleted by age.
+    MostlyAged {
+        /// The volume, as for [`ClockWarning::MostlyFuture`].
+        volume_id: String,
+    },
+}
+
+/// What [`SnapStore::prune`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PruneOutcome {
+    /// Snapshots deleted.
+    pub deleted: usize,
+    /// Clock problems that made retention skip a time rule (log these).
+    pub clock: Vec<ClockWarning>,
+}
+
+/// The size cap over `rest`: oldest dailies first, then the oldest others,
+/// never a volume's newest snapshot.
+fn cap_victims(mut rest: Vec<SnapMeta>) -> Vec<SnapMeta> {
     let mut total: u64 = rest.iter().map(|m| m.bytes).sum();
+    let mut victims = Vec::new();
     if total <= STORE_CAP_BYTES {
         return victims;
     }
@@ -174,8 +271,17 @@ impl FsStore {
 }
 
 /// Write `bytes` to `tmp`, flush to disk, then rename over `target`.
+///
+/// A stale temp left by a crash is removed first (`remove_file` deletes a
+/// link itself, never its target), and the temp is opened `create_new`, so
+/// nothing pre-planted at the temp name is ever followed or written into.
 fn write_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::File::create(tmp)?;
+    // Absent is fine; anything unremovable (a directory) makes create_new fail.
+    let _ = fs::remove_file(tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -230,9 +336,9 @@ impl SnapStore for FsStore {
         })
     }
 
-    fn prune(&self, now_unix: i64) -> usize {
+    fn prune(&self, now_unix: i64) -> PruneOutcome {
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return 0;
+            return PruneOutcome::default();
         };
         let mut files = Vec::new();
         for e in entries.flatten() {
@@ -250,11 +356,17 @@ impl SnapStore for FsStore {
             files.extend(Self::scan(&dir, &vol));
         }
         let metas: Vec<SnapMeta> = files.iter().map(|(_, m)| m.clone()).collect();
-        retention_victims(&metas, now_unix)
+        let r = retention_victims(&metas, now_unix);
+        let deleted = r
+            .victims
             .iter()
             .filter_map(|v| files.iter().find(|(_, m)| m == v))
             .filter(|(p, _)| fs::remove_file(p).is_ok())
-            .count()
+            .count();
+        PruneOutcome {
+            deleted,
+            clock: r.clock,
+        }
     }
 }
 
@@ -262,7 +374,7 @@ impl SnapStore for FsStore {
 pub mod test_mocks {
     use std::cell::RefCell;
 
-    use super::{SnapStore, retention_victims};
+    use super::{PruneOutcome, SnapStore, retention_victims};
     use crate::snapshot::{SnapError, SnapMeta, Snapshot};
 
     /// Snapshots held in memory; `bytes` is the JSON size.
@@ -315,13 +427,16 @@ pub mod test_mocks {
             Ok(())
         }
 
-        fn prune(&self, now_unix: i64) -> usize {
+        fn prune(&self, now_unix: i64) -> PruneOutcome {
             let metas: Vec<SnapMeta> = self.snaps.borrow().iter().map(meta).collect();
-            let victims = retention_victims(&metas, now_unix);
+            let r = retention_victims(&metas, now_unix);
             self.snaps
                 .borrow_mut()
-                .retain(|s| !victims.iter().any(|v| same(v, s)));
-            victims.len()
+                .retain(|s| !r.victims.iter().any(|v| same(v, s)));
+            PruneOutcome {
+                deleted: r.victims.len(),
+                clock: r.clock,
+            }
         }
     }
 }
@@ -426,7 +541,7 @@ mod tests {
         let vol_dir = root.join(volume_dir_name(VOL).expect("guid"));
         fs::write(vol_dir.join(format!("{NOW}-daily.json.tmp")), b"partial").expect("stray");
         fs::write(vol_dir.join("notes.tmp"), b"not ours").expect("foreign");
-        assert_eq!(store.prune(NOW), 2);
+        assert_eq!(store.prune(NOW).deleted, 2);
         let ages: Vec<i64> = store
             .list(VOL)
             .iter()
@@ -464,10 +579,93 @@ mod tests {
             m("C", 1, Reason::Daily, 1),
         ];
         assert_eq!(
-            retention_victims(&metas, NOW),
+            retention_victims(&metas, NOW).victims,
             vec![metas[0].clone()],
-            "more than a day ahead: bad clock; an hour ahead is kept"
+            "a lone snapshot more than a day ahead goes; an hour ahead is kept"
         );
+        assert!(retention_victims(&metas, NOW).clock.is_empty());
+    }
+
+    /// 2009-01-01: a CMOS reset or a boot before NTP sync.
+    const CLOCK_2009: i64 = 1_230_768_000;
+    /// 2030-01-01: a clock jumped forward.
+    const CLOCK_2030: i64 = 1_893_456_000;
+
+    fn dailies(n: i64) -> Vec<SnapMeta> {
+        (0..n).map(|d| m("C", d, Reason::Daily, 1)).collect()
+    }
+
+    #[test]
+    fn prune_keeps_everything_when_clock_is_before_build_floor() {
+        let r = retention_victims(&dailies(30), CLOCK_2009);
+        assert!(r.victims.is_empty(), "every snapshot looks future-dated");
+        assert_eq!(r.clock, vec![ClockWarning::BeforeBuildFloor]);
+    }
+
+    #[test]
+    fn prune_keeps_aged_snapshots_when_clock_jumped_forward() {
+        let mut metas = dailies(30);
+        metas.push(m("D", 1, Reason::Daily, 1));
+        let r = retention_victims(&metas, CLOCK_2030);
+        assert!(r.victims.is_empty(), "everything looks 3 years old");
+        assert_eq!(
+            r.clock,
+            vec![
+                ClockWarning::MostlyAged {
+                    volume_id: "C".into()
+                },
+                ClockWarning::MostlyAged {
+                    volume_id: "D".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_keeps_future_snapshots_when_they_are_not_a_minority() {
+        // Clock behind but past the floor: two of four look future-dated.
+        let now = NOW - 30 * DAY;
+        let mut metas = dailies(2); // NOW, NOW-1d: both > now + 1 day
+        metas.extend([m("C", 40, Reason::Daily, 1), m("C", 41, Reason::Daily, 1)]);
+        let r = retention_victims(&metas, now);
+        assert!(r.victims.is_empty());
+        assert_eq!(
+            r.clock,
+            vec![ClockWarning::MostlyFuture {
+                volume_id: "C".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn prune_reports_clock_warnings() {
+        let store = test_mocks::MemStore::new();
+        store.save(&snap(NOW, Reason::Daily, 1, &[])).expect("save");
+        let out = store.prune(CLOCK_2009);
+        assert_eq!(out.deleted, 0);
+        assert_eq!(out.clock, vec![ClockWarning::BeforeBuildFloor]);
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temp_file() {
+        let root = scratch("stale-temp");
+        let store = FsStore { root: root.clone() };
+        let vol_dir = root.join(volume_dir_name(VOL).expect("guid"));
+        fs::create_dir_all(&vol_dir).expect("dir");
+        let tmp = vol_dir.join(format!("{NOW}-daily.json.tmp"));
+        fs::write(&tmp, b"stale").expect("stale");
+        store.save(&snap(NOW, Reason::Daily, 1, &[])).expect("save");
+        assert!(!tmp.exists());
+        assert_eq!(store.list(VOL).len(), 1);
+        // A directory squatting on the temp name is not written through.
+        fs::create_dir_all(
+            vol_dir
+                .join(format!("{}-daily.json.tmp", NOW + 1))
+                .join("x"),
+        )
+        .expect("squat");
+        assert!(store.save(&snap(NOW + 1, Reason::Daily, 1, &[])).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -517,7 +715,7 @@ mod tests {
             eprintln!("mklink /J unavailable; skipping");
             return;
         }
-        assert_eq!(store.prune(NOW), 0);
+        assert_eq!(store.prune(NOW).deleted, 0);
         assert!(
             victim.join(&old).is_file(),
             "nothing deleted through the junction"
@@ -544,7 +742,7 @@ mod tests {
             m("D", 2, Reason::Daily, 20 * mb),
         ];
         // 330 MB total: one daily gone leaves 260, two leave 190.
-        let victims = retention_victims(&metas, NOW);
+        let victims = retention_victims(&metas, NOW).victims;
         assert_eq!(victims, vec![metas[1].clone(), metas[2].clone()]);
 
         let heavy = vec![
@@ -553,12 +751,15 @@ mod tests {
             m("C", 1, Reason::Daily, 10 * mb),
         ];
         assert_eq!(
-            retention_victims(&heavy, NOW),
+            retention_victims(&heavy, NOW).victims,
             vec![heavy[0].clone()],
             "daily is newest (kept); then oldest warning"
         );
         let lone = vec![m("C", 1, Reason::Daily, 300 * mb)];
-        assert!(retention_victims(&lone, NOW).is_empty(), "newest survives");
+        assert!(
+            retention_victims(&lone, NOW).victims.is_empty(),
+            "newest survives"
+        );
     }
 
     #[test]
@@ -568,7 +769,7 @@ mod tests {
             .save(&snap(NOW - 60 * DAY, Reason::Daily, 1, &[]))
             .expect("save");
         store.save(&snap(NOW, Reason::Daily, 1, &[])).expect("save");
-        assert_eq!(store.prune(NOW), 1);
+        assert_eq!(store.prune(NOW).deleted, 1);
         assert_eq!(store.list(VOL).len(), 1);
     }
 }

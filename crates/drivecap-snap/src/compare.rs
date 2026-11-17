@@ -40,9 +40,23 @@ pub enum RowKind {
     /// its remainder (files directly in it and subfolders too small to
     /// keep). The UI labels it as such; its sparkline is the full subtree.
     Remainder,
-    /// A folder kept now but not in the baseline (new, or below the size
-    /// floor then): its whole subtree, delta = size.
+    /// A folder kept now but not in the baseline: its whole subtree, delta
+    /// = size. It may be genuinely new, or it existed but was not tracked
+    /// then (below the size floor, or dropped by the entry cap); in that
+    /// case the delta overstates its growth and the parent's remainder row
+    /// is understated by the same amount, so totals still add up.
     New,
+}
+
+impl RowKind {
+    /// Short qualifier the UI shows beside the row, if any.
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            RowKind::Folder => None,
+            RowKind::Remainder => Some("files directly in this folder and smaller subfolders"),
+            RowKind::New => Some("new or not tracked then"),
+        }
+    }
 }
 
 /// One folder's change.
@@ -286,7 +300,8 @@ pub fn series(store: &dyn SnapStore, volume_id: &str, key: &str, days: u32) -> V
 /// `(taken_unix, subtree bytes)` for each folder key (root-relative, as in
 /// [`ChangeRow::key`]; case-insensitive, surrounding `\` ignored) over the
 /// last `days` UTC days ending on the newest snapshot's day: the latest
-/// snapshot of each day, oldest first, each loaded once. A day whose
+/// readable snapshot of each day (an unreadable one falls back to that
+/// day's next-latest), oldest first, one load per day. A day whose
 /// snapshot did not keep a folder has no point for it. The map holds every
 /// requested key, as given.
 pub fn series_many(
@@ -302,22 +317,26 @@ pub fn series_many(
         return out;
     };
     let first_day = last_day - i64::from(days) + 1;
-    let mut per_day: HashMap<i64, &SnapMeta> = HashMap::new();
+    // Each day's snapshots, newest first: the first that loads stands for
+    // the day.
+    let mut per_day: HashMap<i64, Vec<&SnapMeta>> = HashMap::new();
     for m in &metas {
         let day = m.taken_unix.div_euclid(DAY);
-        if day < first_day {
-            continue;
-        }
-        let e = per_day.entry(day).or_insert(m);
-        if m.taken_unix > e.taken_unix {
-            *e = m;
+        if day >= first_day {
+            per_day.entry(day).or_default().push(m);
         }
     }
-    let mut picked: Vec<&SnapMeta> = per_day.into_values().collect();
-    picked.sort_by_key(|m| m.taken_unix);
+    let mut days_in: Vec<(i64, Vec<&SnapMeta>)> = per_day.into_iter().collect();
+    days_in.sort_by_key(|(day, _)| *day);
     let wanted: Vec<(&str, String)> = keys.iter().map(|k| (*k, normalize_key(k))).collect();
-    for m in picked {
-        let Ok(s) = store.load(m) else { continue };
+    for (_, mut candidates) in days_in {
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.taken_unix));
+        let Some((m, s)) = candidates
+            .into_iter()
+            .find_map(|m| store.load(m).ok().map(|s| (m, s)))
+        else {
+            continue;
+        };
         let ks = relative_keys(&s.tree);
         let index: HashMap<&str, usize> = ks
             .iter()
@@ -613,6 +632,54 @@ mod tests {
         let (base, latest) = pair();
         let key = &compare(&base, &latest, None, true).rows[0].key;
         assert_eq!(normalize_key(key), r"a\x", "row keys are series keys");
+    }
+
+    /// A store whose load fails for one snapshot (a corrupt file).
+    struct FailingLoad {
+        inner: MemStore,
+        fail_at: i64,
+    }
+
+    impl SnapStore for FailingLoad {
+        fn list(&self, v: &str) -> Vec<SnapMeta> {
+            self.inner.list(v)
+        }
+        fn load(&self, m: &SnapMeta) -> Result<Snapshot, crate::snapshot::SnapError> {
+            if m.taken_unix == self.fail_at {
+                return Err(crate::snapshot::SnapError::NotFound);
+            }
+            self.inner.load(m)
+        }
+        fn save(&self, s: &Snapshot) -> Result<(), crate::snapshot::SnapError> {
+            self.inner.save(s)
+        }
+        fn prune(&self, now: i64) -> crate::store::PruneOutcome {
+            self.inner.prune(now)
+        }
+    }
+
+    #[test]
+    fn series_falls_back_to_the_days_earlier_snapshot() {
+        let (inner, day0) = sparkline_store();
+        let store = FailingLoad {
+            inner,
+            fail_at: day0 + 20 * H,
+        };
+        assert_eq!(
+            series(&store, VOL, "a", 30)[0],
+            (day0 + 8 * H, 10),
+            "day 0's latest is unreadable: its earlier snapshot stands in"
+        );
+    }
+
+    #[test]
+    fn row_kind_hints_for_the_ui() {
+        assert_eq!(RowKind::New.hint(), Some("new or not tracked then"));
+        assert_eq!(
+            RowKind::Remainder.hint(),
+            Some("files directly in this folder and smaller subfolders")
+        );
+        assert_eq!(RowKind::Folder.hint(), None);
     }
 
     #[test]
