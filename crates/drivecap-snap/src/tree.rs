@@ -38,8 +38,9 @@ pub struct BuildOpts {
     /// The owner's full profile path (e.g. `C:\Users\slain`); every other
     /// profile is aggregated. `None` aggregates every profile.
     pub owner_profile: Option<String>,
-    /// The owner's account SID (`S-1-5-21-…`); every other account's
-    /// `$Recycle.Bin\<SID>` is aggregated. `None` aggregates every bin.
+    /// The owner's account SID (`S-1-5-21-…`, `S-1-12-1-…`); every
+    /// `$Recycle.Bin` child but `$Recycle.Bin\<owner_sid>` is aggregated.
+    /// `None` aggregates the whole bin.
     pub owner_sid: Option<String>,
     /// Folders below this subtree size are pruned (unless shallow enough).
     pub floor_bytes: u64,
@@ -465,9 +466,18 @@ impl TreeBuilder {
         DirInfo { class, depth }
     }
 
+    /// The record `r` is named `$Recycle.Bin` (callers check it sits at the
+    /// volume root).
+    fn is_recycle_bin(&self, r: u64) -> bool {
+        self.nodes
+            .get(&r)
+            .and_then(|n| n.link.as_ref())
+            .is_some_and(|(_, n)| n.eq_ignore_ascii_case("$recycle.bin"))
+    }
+
     /// The directory `r` (named `name`, at `depth`) is another account's
-    /// profile (a `Users` or `Windows.old*\Users` child) or recycle bin (a
-    /// `$Recycle.Bin` child named by a SID).
+    /// profile (a `Users` or `Windows.old*\Users` child) or recycle bin (any
+    /// `$Recycle.Bin` child but the owner's SID).
     fn is_other_users(
         &self,
         r: u64,
@@ -480,7 +490,7 @@ impl TreeBuilder {
         else {
             return false;
         };
-        if depth == 2 && parent_name.eq_ignore_ascii_case("$recycle.bin") {
+        if depth == 2 && self.is_recycle_bin(parent_ref) {
             return is_other_user_recycle_bin(name, opts.owner_sid.as_deref());
         }
         (depth == 2 || depth == 3)
@@ -492,12 +502,17 @@ impl TreeBuilder {
             )
     }
 
-    /// Class of a file: its parent directory's.
+    /// Class of a file: its parent directory's, except that a file directly
+    /// in the root-level `$Recycle.Bin` is never the owner's bin, so it is
+    /// other users' (fail closed).
     fn file_class(&self, node: &Node, infos: &HashMap<u64, DirInfo>) -> (Class, Option<u64>) {
         let Some((p, _)) = &node.link else {
             return (Class::Unresolved, None);
         };
         match infos.get(p) {
+            Some(i) if i.class == Class::Normal && i.depth == 1 && self.is_recycle_bin(*p) => {
+                (Class::OtherUser, Some(*p))
+            }
             Some(i) => (i.class, Some(*p)),
             None => (Class::Unresolved, None),
         }
@@ -860,18 +875,18 @@ mod tests {
         );
         assert_eq!(
             size(&t, r"C:\"),
-            308,
+            8,
             "root-level $ user folders are ordinary folders; metafiles never summed"
         );
         assert!(get(&t, r"C:\$Extend").is_none());
-        assert_eq!(size(&t, r"C:\$Recycle.Bin"), 300);
-        assert!(
-            t.top_files
-                .iter()
-                .any(|f| f.path == r"C:\$Recycle.Bin\deleted.bin")
+        assert!(get(&t, r"C:\$Recycle.Bin").is_some(), "an ordinary folder");
+        assert_eq!(
+            t.other_users_bytes, 300,
+            "a loose bin file is not the owner's"
         );
         assert!(t.top_files.iter().all(|f| !f.path.contains("$UsnJrnl")));
-        assert_eq!(t.total_allocated, t.metadata_bytes + 308);
+        assert!(t.top_files.iter().any(|f| f.path == r"C:\$Secure-like"));
+        assert_eq!(t.total_allocated, t.metadata_bytes + 8 + 300);
     }
 
     #[test]
@@ -1034,20 +1049,39 @@ mod tests {
             file(41, 32, "$RBOB.docx", 700),
             dir(33, 30, "S-1-5-18"),
             file(42, 33, "$RSYS.bin", 5),
+            dir(34, 30, "S-1-12-1-11-22-33-44"),
+            dir(35, 34, "$RENTRA"),
+            file(43, 35, "entra-diary.docx", 2000),
+            file(44, 30, "desktop.ini", 1),
         ];
         let mine = BuildOpts {
             owner_sid: Some("S-1-5-21-1-2-3-1000".into()),
             ..keep_all()
         };
         let t = build(recs.clone(), &mine);
-        assert_eq!(t.other_users_bytes, 700);
-        assert_eq!(size(&t, r"C:\$Recycle.Bin"), 105);
+        assert_eq!(
+            t.other_users_bytes,
+            700 + 5 + 2000 + 1,
+            "everything but the owner's bin"
+        );
+        assert_eq!(size(&t, r"C:\$Recycle.Bin"), 100);
+        assert!(
+            t.dirs
+                .iter()
+                .all(|d| d.name != "$RENTRA" && !d.name.starts_with("S-1-12"))
+        );
+        assert!(
+            t.top_files
+                .iter()
+                .all(|f| !f.path.contains("entra") && !f.path.contains("desktop"))
+        );
         assert!(get(&t, r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1000").is_some());
         assert!(t.dirs.iter().all(|d| d.name != "S-1-5-21-1-2-3-1001"));
         assert!(t.top_files.iter().all(|f| !f.path.contains("BOB")));
 
         let unknown = build(recs, &keep_all());
-        assert_eq!(unknown.other_users_bytes, 800, "no owner SID: fail closed");
+        assert_eq!(unknown.other_users_bytes, 2806, "no owner SID: fail closed");
+        assert_eq!(size(&unknown, r"C:\$Recycle.Bin"), 0);
     }
 
     #[test]

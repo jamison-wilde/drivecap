@@ -10,9 +10,9 @@
 //! upgrade, `<volume root>\Windows.old*\Users\<name>`, is a profile too; the
 //! owner's own old profile is aggregated as well (fails closed).
 //!
-//! In `$Recycle.Bin`, each account's bin is a folder named by its SID; a
-//! `S-1-5-21-…` bin other than the owner's SID is another user's
-//! ([`is_other_user_recycle_bin`]).
+//! In `$Recycle.Bin`, each account's bin is a folder named by its SID;
+//! every child except the one named exactly the owner's SID is other
+//! users' ([`is_other_user_recycle_bin`]), whatever its name.
 //!
 //! Known limit: the rule is path-shaped. A profile relocated outside
 //! `Users` (`ProfileImagePath` set to, say, `D:\Profiles\bob`) is not
@@ -40,14 +40,14 @@ fn volume_root(path: &str) -> Option<&str> {
     (guid.len() > 6 && guid[..6].eq_ignore_ascii_case("volume")).then(|| &path[..4 + end])
 }
 
-/// Whether a `$Recycle.Bin` child named `name` is another account's bin:
-/// a `S-1-5-21-…` (local or domain account) SID other than `owner_sid`
-/// (case-insensitive). With no known owner every account's bin is.
+/// Whether a `$Recycle.Bin` child named `name` belongs to other users.
+///
+/// Fails closed: everything except the bin named exactly `owner_sid`
+/// (case-insensitive) — any SID form (local / domain `S-1-5-21-…`, Entra ID
+/// `S-1-12-1-…`, service accounts) and non-SID names alike. With no known
+/// owner every child is.
 pub fn is_other_user_recycle_bin(name: &str, owner_sid: Option<&str>) -> bool {
-    let is_account_sid = name
-        .get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case("s-1-5-21-"));
-    is_account_sid && owner_sid.is_none_or(|o| !o.eq_ignore_ascii_case(name))
+    owner_sid.is_none_or(|o| !o.eq_ignore_ascii_case(name))
 }
 
 /// Whether `path` is another account's profile directory, relative to the
@@ -163,8 +163,19 @@ mod tests {
             is_other_user_recycle_bin("S-1-5-21-111-222-333-1000", None),
             "no owner: fail closed"
         );
-        assert!(!is_other_user_recycle_bin("S-1-5-18", me));
-        assert!(!is_other_user_recycle_bin("desktop.ini", None));
+        let entra = "S-1-12-1-1111111111-2222222222-3333333333-4444444444";
+        assert!(is_other_user_recycle_bin(entra, me), "Entra ID account");
+        assert!(is_other_user_recycle_bin(entra, None));
+        assert!(
+            !is_other_user_recycle_bin(entra, Some(entra)),
+            "an Entra owner"
+        );
+        assert!(is_other_user_recycle_bin("S-1-5-18", me), "any SID form");
+        assert!(
+            is_other_user_recycle_bin("desktop.ini", me),
+            "non-SID names too"
+        );
+        assert!(is_other_user_recycle_bin("desktop.ini", None));
     }
 
     #[test]
