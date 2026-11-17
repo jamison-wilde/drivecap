@@ -14,9 +14,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::HSTRING;
 
-use super::{INSTALL_DIR_NAME, check_install_location, location_chain, store, task};
+use super::{
+    INSTALL_DIR_NAME, check_install_location, check_owner_account, location_chain, store, task,
+};
 use crate::error::{DrivecapError, DrivecapResult};
-use crate::helper_store::{OwnedHandle, check_acl, is_sid_string, owner_and_dacl, token_identity};
+use crate::helper_store::{OwnedHandle, check_acl, owner_and_dacl, token_identity};
 use crate::paths;
 
 const READ_CONTROL: u32 = 0x0002_0000;
@@ -46,11 +48,9 @@ pub fn installed_dir() -> Option<PathBuf> {
 /// [`crate::install`]. Run elevated (the MSI runs it as SYSTEM).
 pub fn install(owner_sid: &str) -> DrivecapResult<()> {
     println!("install-task: drivecap {}", env!("CARGO_PKG_VERSION"));
-    if !is_sid_string(owner_sid) {
-        return Err(DrivecapError::Config(format!(
-            "owner SID {owner_sid:?} is not a SID"
-        )));
-    }
+    // Before anything changes: a system-context deployment must not
+    // re-home the store to SYSTEM or delete the task first.
+    check_owner_account(owner_sid).map_err(DrivecapError::Config)?;
     let (me, elevated) = token_identity()?;
     println!("install-task: running as {me}, elevated={elevated}; owner {owner_sid}");
     if !elevated {
@@ -66,6 +66,10 @@ pub fn install(owner_sid: &str) -> DrivecapResult<()> {
 
     let profile = crate::helper::profile_list_path(owner_sid);
     println!("install-task: owner profile {profile:?}");
+    // The old task goes first, so it cannot start the helper against a
+    // store being rebuilt; register() creates it afresh afterwards.
+    task::unregister()?;
+    println!("install-task: old task (if any) stopped and removed");
     store::prepare(&paths::program_data_dir(), owner_sid, profile.as_deref())?;
     println!(
         "install-task: store {} ready",

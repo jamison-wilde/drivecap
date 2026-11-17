@@ -166,7 +166,9 @@ impl Args {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
-                Box::new(demo::DemoEnv::new(now))
+                // The demo's clock moves in 10-minute steps, so screenshots
+                // taken in one run show the same times.
+                Box::new(demo::DemoEnv::new(now - now.rem_euclid(600)))
             });
         }
         let (root, dev_store) = self.store_root();

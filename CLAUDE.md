@@ -140,11 +140,11 @@ Defined in `crates/drivecap-cli/wix/main.wxs` (WiX v4 schema), built by `./scrip
 The MSI:
 - **Per-machine install** (`Scope="perMachine"`, one UAC prompt) of `drivecap.exe` and `drivecap-investigate.exe` to `[ProgramFiles64Folder]Drivecap` (private `InstallDir`, pinned). 0.1.0 was per-user: users uninstall it first (no cross-scope upgrade)
 - **Owner** = MSI `UserSID` (the installing account), passed as `install-task --owner-sid [UserSID]`
-- **Custom actions** (`WixQuietExec`, stdout → MSI log): `DrivecapInstallTask` (deferred, SYSTEM, `Return="check"`; install, repair, upgrade) with `DrivecapRollbackTask` (rollback of a first install only → `uninstall-task`); `DrivecapUninstallTask` (deferred, SYSTEM, uninstall only, not during an upgrade's removal); `DrivecapRemoveAutostart` (immediate, as the user, uninstall only). Debug with `msiexec /i <msi> /l*v tmp\install.log` and search for `install-task:`
+- **Custom actions** (`WixQuietExec`, stdout → MSI log): `DrivecapInstallTask` (deferred, SYSTEM, `Return="check"`; install, repair, upgrade) with `DrivecapRollbackTask` (rollback of a first install only → `uninstall-task`); `DrivecapUninstallTask` (deferred, SYSTEM, uninstall only, not during an upgrade's removal); `DrivecapRemoveAutostart` (deferred, impersonated = as the user, before `RemoveFiles`, uninstall only). Debug with `msiexec /i <msi> /l*v tmp\install.log` and search for `install-task:`
 - **No HKCU writes**: the app writes its own Run value on first run (`autostart`); the shortcut's KeyPath is HKLM
 - **Start Menu shortcut** (all users) so users can re-launch it
-- **Post-install launch** via the "Launch Drivecap now" checkbox (WixShellExec from the unelevated UI process, no args → `run` default)
-- **Repair** stays enabled (no `ARPNOREPAIR`): it recreates the store and task, the fix for "snapshot store is insecure"
+- **Post-install launch** via the "Launch Drivecap now" checkbox (WixShellExec from the UI process, no args → `run` default). The UI process is unelevated when the MSI is double-clicked; an MSI started from an elevated prompt launches the tray elevated
+- **Repair** stays enabled (no `ARPNOREPAIR`): it re-registers the task and keeps a store that passes the no-follow trust check for the same owner, recreating an untrusted one (or one recorded for another owner) — the fix for "snapshot store is insecure"
 - **`util:CloseApplication`** shuts down a running `drivecap.exe` (tray or helper) and `drivecap-investigate.exe` before file replacement on upgrade/uninstall
 
 WiX v7 install (one-time per machine):

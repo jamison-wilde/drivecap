@@ -236,24 +236,27 @@
                       Impersonate="no"
                       Return="ignore" />
 
-        <!-- Uninstall, as the user (immediate, impersonated): remove the
-             owner's HKCU Run value if it points at this install. Runs before
-             the files go. -->
-        <SetProperty Id="WixQuietExecCmdLine"
+        <!-- Uninstall only (not an upgrade's removal): remove the user's HKCU
+             Run value if it points at this install. Deferred and
+             impersonated, so it runs as the user (HKCU is theirs) and only
+             once the uninstall is elevated and committed to running; before
+             RemoveFiles, while the exe exists. A cancelled UAC prompt
+             leaves the value alone. -->
+
+        <SetProperty Id="DrivecapRemoveAutostart"
                      Value="&quot;[InstallDir]drivecap.exe&quot; remove-autostart"
                      Before="DrivecapRemoveAutostart"
-                     Sequence="execute"
-                     Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+                     Sequence="execute" />
         <CustomAction Id="DrivecapRemoveAutostart"
                       BinaryRef="Wix4UtilCA_X64"
                       DllEntry="WixQuietExec"
-                      Execute="immediate"
+                      Execute="deferred"
                       Impersonate="yes"
                       Return="ignore" />
 
         <InstallExecuteSequence>
             <Custom Action="DrivecapRemoveAutostart"
-                    Before="InstallInitialize"
+                    Before="DrivecapUninstallTask"
                     Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
             <Custom Action="DrivecapRollbackTask"
                     After="InstallFiles"

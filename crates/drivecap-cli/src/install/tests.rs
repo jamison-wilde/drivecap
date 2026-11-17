@@ -235,3 +235,31 @@ fn owner_json_roundtrip() {
     assert_eq!(parse_owner_json(&bytes).unwrap().profile, None);
     assert!(owner_json("not-a-sid", None).is_err());
 }
+
+#[test]
+fn only_a_user_account_sid_can_own_the_store() {
+    for ok in [
+        OWNER,
+        "S-1-5-21-3623811015-3361044348-30300820-1013",
+        "S-1-12-1-1234-5678-9012-3456",
+    ] {
+        assert!(check_owner_account(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-1-0",
+        "S-1-5-21-1-2-3",
+        "S-1-5-21-1-2-3-4-5",
+        "S-1-12-1-1-2-3",
+        "S-1-5-80-1-2-3-4-5",
+        "not a sid",
+        "",
+    ] {
+        let e = check_owner_account(bad).unwrap_err();
+        assert!(e.contains("interactively"), "{bad}: {e}");
+    }
+}

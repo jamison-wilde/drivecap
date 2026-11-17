@@ -30,7 +30,7 @@ use windows::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, OPEN_EXISTING, SetFileInformationByHandle,
 };
 
-use super::keep::{ALWAYS_RECREATED, Decision, Kind, Observed, decide};
+use super::keep::{ALWAYS_RECREATED, Decision, Kind, Observed, decide_for_owner};
 use crate::error::{DrivecapError, DrivecapResult};
 use crate::helper_store::{
     AceInfo, OwnedHandle, delete_on_close, ensure_store_dir, ensure_store_subdir,
@@ -74,7 +74,7 @@ pub fn prepare(store: &Path, owner_sid: &str, profile: Option<&str>) -> Drivecap
     let lost = "recreating it; snapshot history is lost";
     match observe(store) {
         Ok(None) => println!("install-task: no existing store"),
-        Ok(Some(entries)) => match decide(&entries) {
+        Ok(Some(entries)) => match decide_for_owner(&entries, owner_sid, &|| stored_owner(store)) {
             Decision::Keep => {
                 let files = entries.iter().filter(|e| e.path.len() == 3).count();
                 println!("install-task: keeping the existing store ({files} snapshot files)");
@@ -86,7 +86,7 @@ pub fn prepare(store: &Path, owner_sid: &str, profile: Option<&str>) -> Drivecap
                 }
             }
             Decision::Recreate(why) => {
-                println!("install-task: the existing store is not trusted ({why}); {lost}");
+                println!("install-task: the existing store is not kept ({why}); {lost}");
             }
         },
         Err(e) => println!("install-task: cannot inspect the existing store ({e}); {lost}"),
@@ -103,6 +103,13 @@ pub fn prepare(store: &Path, owner_sid: &str, profile: Option<&str>) -> Drivecap
         }
     }
     Err(last.unwrap_or_else(|| DrivecapError::Config("store not created".into())))
+}
+
+/// The SID in a trusted store's `owner.json` (read through the helper's
+/// own no-follow trust check); `None` when missing, unreadable or invalid.
+fn stored_owner(store: &Path) -> Option<String> {
+    let raw = read_store_file(&store.join(OWNER_JSON), MAX_OWNER_JSON_BYTES).ok()??;
+    crate::helper::parse_owner_json(&raw).ok().map(|f| f.sid)
 }
 
 /// Keep a trusted store: delete the entries that are always recreated,
@@ -468,7 +475,10 @@ mod tests {
         let file = entries.iter().find(|e| e.path.len() == 3).unwrap();
         assert_eq!((file.kind, file.links), (Kind::File, 1));
         // Owned by the (unelevated) test user, with a junction: not kept.
-        assert!(matches!(decide(&entries), Decision::Recreate(_)));
+        assert!(matches!(
+            super::super::keep::decide(&entries),
+            Decision::Recreate(_)
+        ));
         assert!(observe(&dir.path().join("absent")).unwrap().is_none());
     }
 

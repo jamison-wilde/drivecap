@@ -34,6 +34,14 @@ if [ "$rc" -ne 2 ]; then
   echo "ERROR: 'drivecap.exe helper --once C:\\' exited $rc, expected 2 (rejected). Refusing to package a dev-helper build." >&2
   exit 1
 fi
+set +e
+"$REPO_ROOT/target/release/drivecap-investigate.exe" --demo >/dev/null 2>&1
+rc=$?
+set -e
+if [ "$rc" -ne 2 ]; then
+  echo "ERROR: 'drivecap-investigate.exe --demo' exited $rc, expected 2 (rejected). Refusing to package a dev build." >&2
+  exit 1
+fi
 
 echo "Building MSI at ${OUT}..."
 mkdir -p "$REPO_ROOT/target/wix"

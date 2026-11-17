@@ -100,7 +100,10 @@ tight, and stays out of your way the rest of the time.
 1. **Upgrading from 0.1.0?** Uninstall it first (**Settings → Apps →
    Drivecap → Uninstall**). 0.1.0 was installed for your account only;
    this version installs for the machine and does not replace it. Your
-   settings in `~/.drivecap/` are kept.
+   settings in `~/.drivecap/` are kept. If you forget, Settings → Apps
+   shows two Drivecap entries; uninstalling 0.1.0 afterwards also removes
+   the login entry and closes the running tray, so start Drivecap once from
+   the Start Menu after that.
 2. Download `drivecap-<version>-x64.msi` from the
    [latest release](https://github.com/jamison-wilde/drivecap/releases/latest).
 3. Run it and accept the one admin (UAC) prompt. Drivecap installs to
@@ -111,9 +114,15 @@ tight, and stays out of your way the rest of the time.
 The account that runs the installer is Drivecap's **owner**: the only
 account that can ask for snapshots and read them. If you install with
 "Run as different user", or type another account's admin password into
-the UAC prompt, that other account becomes the owner.
+the UAC prompt, that other account becomes the owner. Run the installer
+interactively, signed in as the person who will use Drivecap: an install
+pushed as SYSTEM (Intune, SCCM, `psexec -s`) is refused, because SYSTEM
+cannot own the snapshots.
 
-Upgrading keeps your snapshot history. Uninstall from **Settings → Apps**.
+Snapshot history belongs to one owner. An upgrade or repair run by the
+owner keeps it; one run by a different account makes that account the
+owner and starts with no history, so nobody reads snapshots taken for
+someone else. Uninstall from **Settings → Apps**.
 It removes the snapshot helper and its snapshots; your settings in `~/.drivecap/` are kept. If the window ever
 says the snapshot store is insecure, **repair** the install (Control
 Panel → Programs and Features → Drivecap → Repair, or run the MSI again).

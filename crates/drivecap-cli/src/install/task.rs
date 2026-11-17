@@ -58,12 +58,31 @@ fn connect() -> DrivecapResult<ITaskService> {
 }
 
 /// Register `\Drivecap\Snapshot` running `exe`, startable by `owner_sid`,
-/// replacing any existing `\Drivecap` folder; then verify it.
+/// replacing any existing `\Drivecap` folder; then verify it. Fails
+/// closed: after any error past the deletion of the old folder (a failed
+/// registration, or a task that fails its read-back) the folder is
+/// deleted again, so no task is left rather than a rejected one.
 pub fn register(exe: &Path, owner_sid: &str) -> DrivecapResult<()> {
     let reg = task_registration(exe, owner_sid).map_err(config)?;
     let _com = ComScope::enter();
     let svc = connect()?;
     remove_folder(&svc, TASK_FOLDER)?;
+    let result = create_and_verify(&svc, &reg, exe, owner_sid);
+    if result.is_err() {
+        match remove_folder(&svc, TASK_FOLDER) {
+            Ok(()) => println!("install-task: registration failed; no task left behind"),
+            Err(e) => println!("install-task: registration failed and cleanup failed too: {e}"),
+        }
+    }
+    result
+}
+
+fn create_and_verify(
+    svc: &ITaskService,
+    reg: &super::TaskRegistration,
+    exe: &Path,
+    owner_sid: &str,
+) -> DrivecapResult<()> {
     let name = TASK_FOLDER.trim_start_matches('\\');
     // SAFETY: COM calls on interfaces we own; arguments outlive the calls.
     unsafe {
@@ -83,7 +102,7 @@ pub fn register(exe: &Path, owner_sid: &str) -> DrivecapResult<()> {
         )?;
     }
     println!(r"install-task: registered {TASK_FOLDER}\{TASK_NAME}");
-    verify(&svc, exe, owner_sid)
+    verify(svc, exe, owner_sid)
 }
 
 /// Delete `\Drivecap\Snapshot` and the `\Drivecap` folder with
@@ -116,6 +135,11 @@ fn remove_folder(svc: &ITaskService, path: &str) -> DrivecapResult<()> {
             names.push(tasks.get_Item(&VARIANT::from(i))?.Name()?);
         }
         for n in &names {
+            // Stop a running instance first (best effort): a helper must
+            // not keep running against a store being rebuilt.
+            if let Ok(t) = folder.GetTask(n) {
+                let _ = t.Stop(0);
+            }
             folder.DeleteTask(n, 0)?;
             println!(r"install-task: deleted task {path}\{n}");
         }

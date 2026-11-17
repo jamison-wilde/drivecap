@@ -162,6 +162,27 @@ pub fn decide(entries: &[Observed]) -> Decision {
     Decision::Keep
 }
 
+/// [`decide`], and then keep only for the same owner: the kept snapshots
+/// name the previous owner's own files (only *other* profiles are
+/// aggregated), so a store recorded for another account is dropped
+/// ("owner changed"). `stored_owner` reads the trusted `owner.json`'s SID;
+/// it is called only once the tree has passed [`decide`], and `None`
+/// (missing, unreadable, untrusted) also recreates.
+pub fn decide_for_owner(
+    entries: &[Observed],
+    owner_sid: &str,
+    stored_owner: &dyn Fn() -> Option<String>,
+) -> Decision {
+    match decide(entries) {
+        Decision::Keep => match stored_owner() {
+            Some(sid) if sid == owner_sid => Decision::Keep,
+            Some(_) => Decision::Recreate("owner changed".into()),
+            None => Decision::Recreate("owner.json missing or unreadable".into()),
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +362,36 @@ mod tests {
             t.push(entry(path, Kind::File, false, admins_inh()));
             assert!(recreates(&t), "{path:?}");
         }
+    }
+    #[test]
+    fn a_store_recorded_for_another_owner_is_recreated() {
+        let same = || Some(OWNER.to_string());
+        assert_eq!(decide_for_owner(&healthy(), OWNER, &same), Decision::Keep);
+        let other = || Some("S-1-5-21-9-9-9-1002".to_string());
+        assert_eq!(
+            decide_for_owner(&healthy(), OWNER, &other),
+            Decision::Recreate("owner changed".into())
+        );
+        let missing = || None;
+        assert!(matches!(
+            decide_for_owner(&healthy(), OWNER, &missing),
+            Decision::Recreate(_)
+        ));
+    }
+
+    #[test]
+    fn the_stored_owner_is_read_only_for_a_trusted_tree() {
+        let mut t = healthy();
+        t[0].protected = false;
+        let read = std::cell::Cell::new(false);
+        let probe = || {
+            read.set(true);
+            Some(OWNER.to_string())
+        };
+        assert!(matches!(
+            decide_for_owner(&t, OWNER, &probe),
+            Decision::Recreate(_)
+        ));
+        assert!(!read.get(), "owner.json read in an untrusted tree");
     }
 }

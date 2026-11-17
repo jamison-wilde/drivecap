@@ -54,7 +54,8 @@
 - The unelevated side chooses only which enumerated volumes get snapshotted, when and how often (rate-limited, ADR-0005).
 - UAC at install; SmartScreen warns on the unsigned MSI; uninstall removes the task and the store.
 - Upgrade and repair keep the snapshot history when the store passes the installer's trust check (ADR-0005).
-- A failed upgrade or repair is rolled back without touching the task or the store (the rollback action runs only for a first install). The restored version keeps the task, which points at the same pinned path; a store left half-rebuilt is refused by the helper ("repair the install") until a repair, which rebuilds it.
+- `install-task` stops and removes the old task before it touches the store, and registration fails closed (any error after that, a failed read-back included, deletes the `\Drivecap` folder again). So a failed upgrade or repair leaves **no task**: the rollback action runs only for a first install, and the restored version's tray shows "helper task not installed" until a repair, which re-registers it. A store left half-rebuilt is likewise refused by the helper until a repair.
+- The owner SID must be a user account (`S-1-5-21-…` local or domain, `S-1-12-1-…` Entra ID); SYSTEM, services and groups are refused before anything changes. A store recorded for a different owner is not kept (ADR-0005).
 
 ## References
 

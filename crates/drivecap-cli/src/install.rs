@@ -337,3 +337,26 @@ pub fn owner_json(sid: &str, profile: Option<&str>) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests;
+
+/// Refuse an owner that is not a user account: a local or domain account
+/// (`S-1-5-21-<3 domain parts>-<RID>`) or an Entra ID account
+/// (`S-1-12-1-<4 parts>`). A system-context deployment (Intune, SCCM,
+/// `psexec -s`) passes SYSTEM or a service SID, which must not own the
+/// store; checked before anything changes.
+pub fn check_owner_account(sid: &str) -> Result<(), String> {
+    let account = is_sid_string(sid)
+        && [("S-1-5-21-", 4), ("S-1-12-1-", 4)]
+            .iter()
+            .any(|(prefix, parts)| {
+                sid.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.split('-').count() == *parts)
+            });
+    if account {
+        Ok(())
+    } else {
+        Err(format!(
+            "owner SID {sid:?} is not a user account (SYSTEM, a service or a group?): \
+             run the installer interactively, signed in as the person who will use Drivecap"
+        ))
+    }
+}
