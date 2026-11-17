@@ -306,6 +306,12 @@ pub struct TreeBuilder {
     exts: Vec<Ext>,
     /// Bytes of records whose index is beyond [`nodes::MAX_REF`].
     dropped: u64,
+    /// Files below this footprint keep their parent but not their name
+    /// (see [`TreeBuilder::set_file_name_floor`]).
+    name_floor: u64,
+    /// Child facts per parent, gathered as names arrive:
+    /// (.git file, .git dir, project marker).
+    facts: HashMap<u64, (bool, bool, bool)>,
 }
 
 impl TreeBuilder {
@@ -321,7 +327,37 @@ impl TreeBuilder {
             nodes: NodeStore::default(),
             exts: Vec::new(),
             dropped: 0,
+            name_floor: 0,
+            facts: HashMap::new(),
         }
+    }
+
+    /// Keep the names of files whose footprint is under `bytes` only as
+    /// far as folder flags need them; such files never appear in
+    /// [`VolumeTree::top_files`]. Files with an `$ATTRIBUTE_LIST` (whose
+    /// size may live in extension records) always keep their name. The
+    /// helper sets 1 MiB: most of a system drive's millions of names are
+    /// small files, and the name arena is most of the builder's memory.
+    /// Default 0 keeps every name.
+    pub fn set_file_name_floor(&mut self, bytes: u64) {
+        self.name_floor = bytes;
+    }
+
+    /// Record what a child named `name` tells its parent's flags.
+    fn note_child(&mut self, parent: u64, name: &str, is_dir: bool) {
+        let git = name.eq_ignore_ascii_case(".git");
+        let marker = !is_dir && is_project_marker(name);
+        if git || marker {
+            let g = self.facts.entry(parent).or_default();
+            g.0 |= git && !is_dir;
+            g.1 |= git && is_dir;
+            g.2 |= marker;
+        }
+    }
+
+    /// Whether a file of footprint `fp` keeps its name.
+    fn keeps_name(&self, is_dir: bool, fp: u64, has_attribute_list: bool) -> bool {
+        is_dir || has_attribute_list || fp >= self.name_floor
     }
 
     /// Reserve room for `records` MFT slots up front (the reader knows the
@@ -344,7 +380,13 @@ impl TreeBuilder {
             });
             return;
         }
-        let link = link.as_ref().map(|(p, n)| (*p, n.as_str()));
+        if let Some((p, n)) = &link {
+            self.note_child(*p, n, rec.is_dir);
+        }
+        let keep = self.keeps_name(rec.is_dir, fp, rec.has_attribute_list);
+        let link = link
+            .as_ref()
+            .map(|(p, n)| (*p, if keep { n.as_str() } else { "" }));
         if !self
             .nodes
             .insert(rec.ref_no, rec.seq, rec.is_dir, link, fp, rec.modified_unix)
@@ -384,18 +426,21 @@ impl TreeBuilder {
     fn merge_extensions(&mut self) -> u64 {
         let mut lost: u64 = 0;
         for e in std::mem::take(&mut self.exts) {
-            match self.nodes.get_mut(e.base) {
+            let is_dir = match self.nodes.get_mut(e.base) {
                 Some(n) if n.seq == e.base_seq => {
                     n.footprint = n.footprint.saturating_add(e.footprint);
+                    n.is_dir()
                 }
                 _ => {
                     lost = lost.saturating_add(e.footprint);
                     continue;
                 }
-            }
+            };
             if self.nodes.link(e.base).is_none()
                 && let Some((p, name)) = &e.link
             {
+                self.note_child(*p, name, is_dir);
+                // An extension exists only alongside an attribute list.
                 self.nodes.set_link(e.base, (*p, name));
             }
         }
@@ -572,21 +617,7 @@ impl TreeBuilder {
     /// Kept directories (sorted parents first) as entries with dense ids.
     fn dir_entries(&self, kept: &[(u64, u32)], sums: &HashMap<u64, Sum>) -> Vec<DirEntry> {
         let mut ids: HashMap<u64, u32> = HashMap::with_capacity(kept.len());
-        // Child facts per parent: (.git file, .git dir, project marker).
-        let mut facts: HashMap<u64, (bool, bool, bool)> = HashMap::new();
-        for (_, n) in self.nodes.iter() {
-            let Some((p, name)) = self.nodes.node_link(n) else {
-                continue;
-            };
-            let git = name.eq_ignore_ascii_case(".git");
-            let marker = !n.is_dir() && is_project_marker(name);
-            if git || marker {
-                let g = facts.entry(p).or_default();
-                g.0 |= git && !n.is_dir();
-                g.1 |= git && n.is_dir();
-                g.2 |= marker;
-            }
-        }
+        let facts = &self.facts;
         let mut out = Vec::with_capacity(kept.len());
         for (i, &(r, _)) in kept.iter().enumerate() {
             let id = i as u32;
@@ -648,6 +679,10 @@ impl TreeBuilder {
             *r >= FIRST_USER_REF
                 && !node.is_dir()
                 && node.footprint > 0
+                && self
+                    .nodes
+                    .node_link(node)
+                    .is_some_and(|(_, n)| !n.is_empty())
                 && self.file_class(node, infos).0 == Class::Normal
         });
         for (r, node) in candidates {
@@ -1199,6 +1234,30 @@ mod tests {
             ],
             "bob's 1000-byte file is larger but hidden"
         );
+    }
+
+    #[test]
+    fn file_name_floor_keeps_sums_and_flags_but_drops_small_names() {
+        let mut b = TreeBuilder::new(r"C:\");
+        b.set_file_name_floor(1000);
+        let mut listed = file(43, 30, "fragmented", 10);
+        listed.has_attribute_list = true;
+        for r in [
+            root(),
+            dir(30, ROOT_REF, "proj"),
+            file(40, 30, ".git", 10),
+            file(41, 30, "Cargo.toml", 10),
+            file(42, 30, "big", 5000),
+            listed,
+        ] {
+            b.add(r);
+        }
+        let t = b.finish(&keep_all());
+        let proj = get(&t, r"C:\proj").expect("proj");
+        assert!(proj.flags.has_git_file && proj.flags.has_project_marker);
+        assert_eq!((proj.allocated, proj.files), (5030, 4));
+        let top: Vec<&str> = t.top_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(top, vec![r"C:\proj\big", r"C:\proj\fragmented"]);
     }
 
     #[test]

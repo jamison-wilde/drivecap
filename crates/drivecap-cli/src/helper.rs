@@ -44,6 +44,9 @@ pub const MAX_REQUESTS_PER_RUN: usize = 256;
 /// Most record slots reserved up front (64 Mi; a 500 GB system drive has
 /// about 4 Mi); a larger MFT still works, growing as it is read.
 const MAX_RESERVED_RECORDS: u64 = 1 << 26;
+/// Files smaller than this keep no name in memory and are never listed
+/// as top files (keeps C: well under the memory budget).
+const TOP_FILE_FLOOR_BYTES: u64 = 1 << 20;
 /// Largest `owner.json` the helper reads.
 pub const MAX_OWNER_JSON_BYTES: usize = 4096;
 
@@ -304,6 +307,7 @@ fn read_tree(
 ) -> DrivecapResult<(drivecap_snap::tree::VolumeTree, ReadStats)> {
     let (geo, bytes_per_sector) = src.geometry()?;
     let mut builder = TreeBuilder::new(mount);
+    builder.set_file_name_floor(TOP_FILE_FLOOR_BYTES);
     if let Some(n) = src.record_count() {
         builder.reserve(n.min(MAX_RESERVED_RECORDS) as usize);
     }
