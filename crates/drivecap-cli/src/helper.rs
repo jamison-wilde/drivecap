@@ -247,11 +247,13 @@ fn snapshot_pass(
                 out.taken.push(report);
             }
             Ok(Err(e)) => {
-                log::error!("helper: snapshot of {} failed: {e}", vol.mount);
+                // The GUID, never the mount: a folder mount can name another
+                // user's profile (ADR-0005: logs never name other users' paths).
+                log::error!("helper: snapshot of {} failed: {e}", vol.id.0);
                 out.failed.push((vol.id.clone(), e.to_string()));
             }
             Err(_) => {
-                log::error!("helper: snapshot of {} panicked", vol.mount);
+                log::error!("helper: snapshot of {} panicked", vol.id.0);
                 out.failed.push((vol.id.clone(), "panicked".into()));
             }
         }
