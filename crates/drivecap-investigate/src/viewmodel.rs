@@ -90,6 +90,11 @@ pub enum Note {
         /// The helper's problem.
         problem: String,
     },
+    /// The newest snapshot could not be read; showing an older one.
+    Unreadable {
+        /// The unreadable snapshot's time.
+        taken_unix: i64,
+    },
     /// A refresh was asked for and did not finish; showing the old one.
     RefreshFailed {
         /// What went wrong.
@@ -108,6 +113,10 @@ impl Note {
             Note::Stale { problem } => {
                 format!("{problem} \u{2014} showing the newest snapshot")
             }
+            Note::Unreadable { taken_unix } => format!(
+                "the newest snapshot (from {}) could not be read — showing an older one",
+                format::ago(*taken_unix, now_unix)
+            ),
             Note::RefreshFailed { message } => {
                 format!("refresh failed ({message}); showing the newest snapshot")
             }
@@ -199,8 +208,10 @@ fn show(meta: SnapMeta, note: Option<Note>) -> Plan {
 /// show the newest, labelled, or say nothing can be shown.
 fn refresh_or_fallback(newest: Option<&SnapMeta>, helper: &HelperState) -> Plan {
     if helper.can_refresh() {
+        // Always queue this volume's request: a helper already running
+        // (for another volume) re-scans `requests\` before it exits.
         return Plan::Refresh {
-            start: *helper != HelperState::Running,
+            start: true,
             fallback: newest.cloned(),
         };
     }
@@ -478,10 +489,10 @@ mod tests {
         assert_eq!(
             plan_open(open(&stale, None), &HelperState::Running),
             Plan::Refresh {
-                start: false,
+                start: true,
                 fallback: Some(stale[0].clone())
             },
-            "already running: just wait"
+            "running for another volume: still queue this one's request"
         );
     }
 

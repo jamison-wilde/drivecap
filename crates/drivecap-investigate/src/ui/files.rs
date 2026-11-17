@@ -4,7 +4,7 @@ use egui::{Align, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::data::ViewData;
-use crate::files::{GroupBy, group};
+use crate::files::{Group, GroupBy, group};
 use crate::format;
 use crate::theme::Theme;
 use crate::ui::widgets::{chip, item_actions, path_label};
@@ -17,14 +17,19 @@ enum Line {
 
 /// Draw the view; `by` is the group-by toggle, changed in place.
 pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, by: &mut GroupBy, now: i64) {
+    toolbar(ui, theme, &v.snap.mount, by);
+    ui.add_space(6.0);
+    let groups = group(&v.files, *by);
+    table(ui, theme, v, &groups, *by != GroupBy::None, now);
+}
+
+/// Title, the group-by toggle (changed in place) and the actions hint.
+fn toolbar(ui: &mut Ui, theme: &Theme, mount: &str, by: &mut GroupBy) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(format!(
-                "Largest files on {}",
-                format::mount_name(&v.snap.mount)
-            ))
-            .size(20.0)
-            .strong(),
+            RichText::new(format!("Largest files on {}", format::mount_name(mount)))
+                .size(20.0)
+                .strong(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             for (g, name) in [
@@ -42,11 +47,14 @@ pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, by: &mut GroupBy, now: i64
             .size(11.5)
             .color(theme.muted),
     );
-    ui.add_space(6.0);
-    let groups = group(&v.files, *by);
+}
+
+/// The file table: `groups` of `v.files`, each under a header row (with
+/// its count and total) when `headers`; rows open in Explorer.
+fn table(ui: &mut Ui, theme: &Theme, v: &ViewData, groups: &[Group], headers: bool, now: i64) {
     let mut lines = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
-        if *by != GroupBy::None {
+        if headers {
             lines.push(Line::Header(gi));
         }
         lines.extend(g.rows.iter().map(|&r| Line::File(r)));

@@ -130,6 +130,12 @@ struct Worker<'a> {
 impl Worker<'_> {
     fn open(&mut self, volume: &str, from_warning: Option<i64>) {
         self.watch = None;
+        // No volume given: the first supported one (as --help says).
+        let volume = match (volume.is_empty(), self.volumes.first()) {
+            (true, Some(first)) => first.id.clone(),
+            _ => volume.to_string(),
+        };
+        let volume = volume.as_str();
         let known = self
             .volumes
             .iter()
@@ -234,18 +240,34 @@ impl Worker<'_> {
         }
     }
 
+    /// Load `meta`; when it cannot be read, the newest older snapshot
+    /// that can, labelled [`Note::Unreadable`]; Failed only when none can.
     fn load(&mut self, meta: &SnapMeta, note: Option<Note>) {
         let live = self.env.live_free(&meta.volume_id);
-        match load_view(self.env.store(), meta, live, note, self.env.now_unix()) {
-            Ok(v) => (self.out)(Msg::Loaded(Box::new(v))),
-            Err(e) => {
-                log::warn!("investigate: snapshot {} unreadable: {e}", meta.taken_unix);
-                (self.out)(Msg::Screen(Screen::Failed {
-                    message: format!("cannot read the snapshot ({e})"),
-                    log: self.env.helper_log(),
-                }));
+        let now = self.env.now_unix();
+        let first_err = match load_view(self.env.store(), meta, live, note, now) {
+            Ok(v) => return (self.out)(Msg::Loaded(Box::new(v))),
+            Err(e) => e,
+        };
+        log::warn!(
+            "investigate: snapshot {} unreadable: {first_err}",
+            meta.taken_unix
+        );
+        let mut older = self.env.store().list(&meta.volume_id);
+        older.retain(|m| m.taken_unix < meta.taken_unix);
+        for m in older.iter().rev() {
+            let label = Note::Unreadable {
+                taken_unix: meta.taken_unix,
+            };
+            match load_view(self.env.store(), m, live, Some(label), now) {
+                Ok(v) => return (self.out)(Msg::Loaded(Box::new(v))),
+                Err(e) => log::warn!("investigate: snapshot {} unreadable: {e}", m.taken_unix),
             }
         }
+        (self.out)(Msg::Screen(Screen::Failed {
+            message: format!("cannot read the snapshot ({first_err})"),
+            log: self.env.helper_log(),
+        }));
     }
 }
 
@@ -253,15 +275,40 @@ impl Worker<'_> {
 mod tests {
     use super::*;
     use crate::data::testdata::{VOL, snap};
-    use drivecap_snap::snapshot::Reason;
+    use drivecap_snap::snapshot::{Reason, SnapError};
     use drivecap_snap::store::test_mocks::MemStore;
     use std::cell::RefCell;
     use std::sync::mpsc::channel;
 
     const NOW: i64 = 1_800_000_000;
 
+    /// A [`MemStore`] whose snapshot taken at `broken` fails to load.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: MemStore,
+        broken: Option<i64>,
+    }
+
+    impl SnapStore for FlakyStore {
+        fn list(&self, v: &str) -> Vec<SnapMeta> {
+            self.inner.list(v)
+        }
+        fn load(&self, m: &SnapMeta) -> Result<drivecap_snap::snapshot::Snapshot, SnapError> {
+            if Some(m.taken_unix) == self.broken {
+                return Err(SnapError::UnsupportedVersion(99));
+            }
+            self.inner.load(m)
+        }
+        fn save(&self, s: &drivecap_snap::snapshot::Snapshot) -> Result<(), SnapError> {
+            self.inner.save(s)
+        }
+        fn prune(&self, now: i64) -> drivecap_snap::store::PruneOutcome {
+            self.inner.prune(now)
+        }
+    }
+
     struct MockEnv {
-        store: MemStore,
+        store: FlakyStore,
         helper: HelperState,
         start: Result<RunStart, String>,
         starts: RefCell<usize>,
@@ -270,7 +317,7 @@ mod tests {
     impl MockEnv {
         fn new() -> Self {
             MockEnv {
-                store: MemStore::new(),
+                store: FlakyStore::default(),
                 helper: HelperState::Ready,
                 start: Ok(RunStart::Started { last_result: 0 }),
                 starts: RefCell::new(0),
@@ -387,5 +434,74 @@ mod tests {
                 .any(|m| matches!(m, Msg::Screen(Screen::HelperUnavailable(_))))
         );
         assert!(msgs.iter().any(|m| matches!(m, Msg::Helper(Some(_)))));
+    }
+
+    fn loaded_note(msgs: &[Msg]) -> Option<Option<Note>> {
+        msgs.iter().find_map(|m| match m {
+            Msg::Loaded(v) => Some(v.note.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn refresh_while_the_helper_runs_still_queues_a_request() {
+        let mut env = MockEnv::new();
+        env.helper = HelperState::Running;
+        env.start = Ok(RunStart::AlreadyRunning);
+        let s = snap(NOW - 1_800, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        drive(&env, vec![open_cmd(VOL), Cmd::Refresh]);
+        assert_eq!(*env.starts.borrow(), 1, "request written, run asked for");
+    }
+
+    #[test]
+    fn a_stale_open_while_the_helper_runs_still_queues_a_request() {
+        let mut env = MockEnv::new();
+        env.helper = HelperState::Running;
+        env.start = Ok(RunStart::AlreadyRunning);
+        let s = snap(NOW - 7_200, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        drive(&env, vec![open_cmd(VOL)]);
+        assert_eq!(*env.starts.borrow(), 1);
+    }
+
+    #[test]
+    fn no_volume_opens_the_first_supported_one() {
+        let env = MockEnv::new();
+        let msgs = drive(&env, vec![open_cmd("")]);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::Opened(v) if v.id == VOL))
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, Msg::Screen(Screen::Unsupported(_))))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_newest_snapshot_falls_back_to_an_older_one() {
+        let mut env = MockEnv::new();
+        let dirs = [("C:\\", None, 100)];
+        env.store
+            .save(&snap(NOW - 600, Reason::Daily, 900, &dirs, &[]))
+            .unwrap();
+        env.store
+            .save(&snap(NOW - 60, Reason::Request, 900, &dirs, &[]))
+            .unwrap();
+        env.store.broken = Some(NOW - 60);
+        let msgs = drive(&env, vec![open_cmd(VOL)]);
+        assert_eq!(
+            loaded_note(&msgs),
+            Some(Some(Note::Unreadable {
+                taken_unix: NOW - 60
+            }))
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m, Msg::Screen(Screen::Failed { .. })))
+        );
     }
 }

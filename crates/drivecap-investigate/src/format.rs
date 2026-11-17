@@ -109,9 +109,40 @@ pub fn elide_start(path: &str, max_chars: usize) -> String {
     format!("\u{2026}\\{}", kept.join("\\"))
 }
 
+/// The first of `candidates` (longest first, e.g. `"name size"` then
+/// `"name"`) that `fits`; failing all, the last one cut short with `…`
+/// (at least one character kept); `None` when even that does not fit.
+pub fn fit_label(candidates: &[String], fits: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(c) = candidates.iter().find(|c| fits(c)) {
+        return Some(c.clone());
+    }
+    let last: Vec<char> = candidates.last()?.chars().collect();
+    (1..last.len())
+        .rev()
+        .map(|k| format!("{}\u{2026}", last[..k].iter().collect::<String>()))
+        .find(|s| fits(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_fit_whole_then_shorter_then_elided_or_not_at_all() {
+        let c = vec![
+            "System Volume 7.0 GB".to_string(),
+            "System Volume".to_string(),
+        ];
+        let within = |n: usize| move |s: &str| s.chars().count() <= n;
+        assert_eq!(
+            fit_label(&c, within(30)).as_deref(),
+            Some("System Volume 7.0 GB")
+        );
+        assert_eq!(fit_label(&c, within(14)).as_deref(), Some("System Volume"));
+        assert_eq!(fit_label(&c, within(8)).as_deref(), Some("System \u{2026}"));
+        assert_eq!(fit_label(&c, within(1)), None);
+        assert_eq!(fit_label(&[], within(10)), None);
+    }
 
     const GIB: u64 = 1 << 30;
     const NOW: i64 = 1_794_936_421; // Tue 2026-11-17 17:27:01 UTC

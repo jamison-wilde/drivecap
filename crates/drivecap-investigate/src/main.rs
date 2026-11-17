@@ -146,6 +146,49 @@ fn ico_png(ico: &[u8], size: u8) -> Option<&[u8]> {
     })
 }
 
+/// Start the [`session`] worker reading the store at `root`. It sends to
+/// `msgs` and wakes `ctx`; if it panics or cannot start, the window shows
+/// the Failed screen instead of spinning forever.
+fn spawn_session(
+    ctx: egui::Context,
+    root: PathBuf,
+    dev_store: bool,
+    cmds: std::sync::mpsc::Receiver<session::Cmd>,
+    msgs: std::sync::mpsc::Sender<session::Msg>,
+) {
+    let fail = {
+        let (ctx, msgs) = (ctx.clone(), msgs.clone());
+        move |message: String| {
+            let _ = msgs.send(session::Msg::Screen(viewmodel::Screen::Failed {
+                message,
+                log: drivecap_log::log_path().display().to_string(),
+            }));
+            ctx.request_repaint();
+        }
+    };
+    let fail_spawn = fail.clone();
+    let spawned = std::thread::Builder::new()
+        .name("session".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let env = sys::Win32Env::new(root, dev_store);
+                let out = |m| {
+                    let _ = msgs.send(m);
+                    ctx.request_repaint();
+                };
+                session::run(&env, &cmds, &out);
+            }));
+            if r.is_err() {
+                log::error!("investigate: the session worker panicked");
+                fail("the window's worker stopped unexpectedly".into());
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("investigate: cannot start the worker: {e}");
+        fail_spawn(format!("cannot start the window's worker ({e})"));
+    }
+}
+
 fn main() {
     let args = match Args::try_parse() {
         Ok(a) => a,
@@ -187,26 +230,8 @@ fn main() {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            let ctx = cc.egui_ctx.clone();
             let worker_cmds = cmd_tx.clone();
-            let spawned = std::thread::Builder::new()
-                .name("session".into())
-                .spawn(move || {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let env = sys::Win32Env::new(root, dev_store);
-                        let out = |m| {
-                            let _ = msg_tx.send(m);
-                            ctx.request_repaint();
-                        };
-                        session::run(&env, &cmd_rx, &out);
-                    }));
-                    if r.is_err() {
-                        log::error!("investigate: the session worker panicked");
-                    }
-                });
-            if let Err(e) = spawned {
-                log::error!("investigate: cannot start the worker: {e}");
-            }
+            spawn_session(cc.egui_ctx.clone(), root, dev_store, cmd_rx, msg_tx);
             let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some(), tab, forced_dark);
             // Open the asked-for volume, or the first supported one once
             // the list arrives (the worker handles an unknown id).

@@ -8,7 +8,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::data::ViewData;
 use crate::format;
-use crate::map::{BoxKind, MapBox, REMAINDER_ID, Zoom, level, tree_rows, unchanged_30_days};
+use crate::map::{BoxKind, MapBox, Zoom, level, tree_rows, unchanged_30_days, volume_used};
 use crate::tags::{self, Chip};
 use crate::theme::Theme;
 use crate::treemap::{Rect, squarify};
@@ -39,15 +39,20 @@ impl MapState {
     }
 }
 
+/// The volume's used bytes when the snapshot was taken (as Windows
+/// reports it: total − free).
+fn snapshot_used(v: &ViewData) -> u64 {
+    volume_used(v.snap.volume_total, v.snap.volume_free)
+}
+
 /// Draw the view.
 pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
-    let tree = &v.snap.tree;
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!(
                 "{} {} used",
                 format::mount_name(&v.snap.mount),
-                format::size(tree.total_allocated)
+                format::size(snapshot_used(v))
             ))
             .size(20.0)
             .strong(),
@@ -101,7 +106,7 @@ fn lighten(c: Color32, t: f32) -> Color32 {
 
 fn treemap(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState, area: egui::Rect) {
     let current = st.zoom.current();
-    let boxes = level(&v.snap.tree, &v.kids, current);
+    let boxes = level(&v.snap.tree, &v.kids, current, snapshot_used(v));
     let items: Vec<(u32, u64)> = boxes.iter().map(|b| (b.id, b.size)).collect();
     let laid = squarify(
         &items,
@@ -163,15 +168,29 @@ fn label_box(ui: &Ui, theme: &Theme, v: &ViewData, b: &MapBox, rect: egui::Rect)
         return;
     }
     let p = ui.painter().with_clip_rect(rect.shrink(3.0));
+    let max_w = rect.width() - 10.0;
+    let fits = |font: &FontId| {
+        let font = font.clone();
+        move |s: &str| {
+            let g = ui
+                .painter()
+                .layout_no_wrap(s.to_string(), font.clone(), theme.on_colour);
+            g.size().x <= max_w
+        }
+    };
     let name = format::mount_name(&b.label);
-    p.text(
-        rect.left_top() + Vec2::new(5.0, 3.0),
-        egui::Align2::LEFT_TOP,
-        format!("{name} {}", format::size(b.size)),
-        FontId::proportional(12.5),
-        theme.on_colour,
-    );
-    if b.id >= REMAINDER_ID - 3 || rect.height() < 36.0 {
+    let title_font = FontId::proportional(12.5);
+    let title = [format!("{name} {}", format::size(b.size)), name.to_string()];
+    if let Some(t) = format::fit_label(&title, fits(&title_font)) {
+        p.text(
+            rect.left_top() + Vec2::new(5.0, 3.0),
+            egui::Align2::LEFT_TOP,
+            t,
+            title_font,
+            theme.on_colour,
+        );
+    }
+    if !matches!(b.kind, BoxKind::Folder { .. }) || rect.height() < 36.0 {
         return;
     }
     let kids = v.kids.get(b.id as usize).map_or(&[][..], Vec::as_slice);
@@ -181,12 +200,18 @@ fn label_box(ui: &Ui, theme: &Theme, v: &ViewData, b: &MapBox, rect: egui::Rect)
         .filter_map(|&k| v.snap.tree.dirs.get(k as usize))
         .map(|d| format!("{} {}", d.name, format::size(d.allocated)))
         .collect();
-    if !preview.is_empty() {
+    // Fewer children first, then an elided single one.
+    let options: Vec<String> = (1..=preview.len())
+        .rev()
+        .map(|n| preview[..n].join(" \u{b7} "))
+        .collect();
+    let font = FontId::proportional(11.0);
+    if let Some(t) = format::fit_label(&options, fits(&font)) {
         p.text(
             rect.left_top() + Vec2::new(5.0, 20.0),
             egui::Align2::LEFT_TOP,
-            preview.join(" \u{b7} "),
-            FontId::proportional(11.0),
+            t,
+            font,
             theme.on_colour.gamma_multiply(0.8),
         );
     }

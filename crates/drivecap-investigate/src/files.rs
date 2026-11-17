@@ -8,6 +8,9 @@ use drivecap_snap::tree::VolumeTree;
 use crate::tags::{Chip, category_name, chip};
 
 const DAY: i64 = 86_400;
+/// 1980-01-02: earlier modified times are the DOS/zip zero date that
+/// unpackers write, not real ones, and read as unknown.
+pub const KNOWN_TIME_FLOOR: i64 = 315_532_800;
 
 /// How the table is grouped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +51,9 @@ pub struct Group {
 
 /// A file's modified age: `"today"` (under a day, or in the future),
 /// `"2 d"`, `"3 wk"` (from 14 days), `"3 mo"` (from 60 days), `"2 yr"`
-/// (from 365 days); `"—"` when unknown (0).
+/// (from 365 days); `"—"` when unknown (before [`KNOWN_TIME_FLOOR`]).
 pub fn age(modified_unix: i64, now_unix: i64) -> String {
-    if modified_unix <= 0 {
+    if modified_unix < KNOWN_TIME_FLOOR {
         return "—".into();
     }
     match (now_unix - modified_unix).div_euclid(DAY) {
@@ -140,6 +143,8 @@ mod tests {
         assert_eq!(age(NOW - 95 * DAY, NOW), "3 mo");
         assert_eq!(age(NOW - 800 * DAY, NOW), "2 yr");
         assert_eq!(age(0, NOW), "\u{2014}", "unknown");
+        assert_eq!(age(315_532_800 - 1, NOW), "\u{2014}", "DOS zero date");
+        assert_eq!(age(315_532_800, NOW), "47 yr", "1980-01-02 is real");
     }
 
     fn rows() -> Vec<FileRow> {

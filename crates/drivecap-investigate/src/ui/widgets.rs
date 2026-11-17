@@ -48,12 +48,13 @@ pub fn boxed_text(ui: &Ui, rect: Rect, text: &str, colour: Color32, size: f32) {
 /// Double-click opens `path` in Explorer; right-click offers Open in
 /// Explorer and Copy path. Nothing deletes.
 pub fn item_actions(resp: &Response, path: &str) {
+    let ui_ctx = &resp.ctx;
     if resp.double_clicked() {
-        open_in_explorer(path);
+        open_in_explorer(ui_ctx, path);
     }
     resp.context_menu(|ui| {
         if ui.button("Open in Explorer").clicked() {
-            open_in_explorer(path);
+            open_in_explorer(ui_ctx, path);
             ui.close_menu();
         }
         if ui.button("Copy path").clicked() {

@@ -19,6 +19,8 @@ use crate::viewmodel::{Note, Screen};
 
 /// How often the system theme is re-read.
 const THEME_POLL: Duration = Duration::from_secs(2);
+/// Repaint interval while a refresh runs (its seconds counter).
+const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 /// The window's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +200,14 @@ impl App {
                 self.refresh();
             }
         });
+    }
+
+    /// Warnings under the top bar: the helper's problem, the snapshot's
+    /// note, a failed Explorer open, the drive-health note.
+    fn banners(&self, ui: &mut egui::Ui, now: i64) {
+        if let Some(n) = crate::explorer::notice() {
+            ui.label(RichText::new(n).color(self.theme.warning));
+        }
         // A stale-snapshot note already carries the helper's problem.
         let noted = self
             .data
@@ -303,6 +313,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 self.top_bar(ui, now);
+                self.banners(ui, now);
                 ui.add_space(4.0);
                 self.tabs(ui);
             });
@@ -324,8 +335,10 @@ impl eframe::App for App {
                 },
                 _ => self.screen(ui),
             });
-        // Spinners, the refresh timer and theme polling need frames; the
-        // worker also wakes the UI when it sends.
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // The worker wakes the UI when it sends and spinners ask for their
+        // own frames; only the refresh's seconds counter needs a tick, and
+        // otherwise the theme check every THEME_POLL.
+        let busy = self.refreshing || matches!(self.screen, Screen::Refreshing { .. });
+        ctx.request_repaint_after(if busy { REFRESH_TICK } else { THEME_POLL });
     }
 }

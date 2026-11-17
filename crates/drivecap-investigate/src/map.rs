@@ -18,6 +18,8 @@ pub const OTHER_USERS_ID: u32 = u32::MAX - 1;
 pub const METADATA_ID: u32 = u32::MAX - 2;
 /// Box id of records that could not be placed.
 pub const UNRESOLVED_ID: u32 = u32::MAX - 3;
+/// Box id of used space no file record accounts for.
+pub const NOT_IN_SNAPSHOT_ID: u32 = u32::MAX - 4;
 
 /// Series span (days) needed before a folder can be called unchanged.
 pub const UNCHANGED_DAYS: i64 = 29;
@@ -66,8 +68,11 @@ pub fn children(tree: &VolumeTree) -> Vec<Vec<u32>> {
 }
 
 /// The boxes of folder `dir` (with `kids = children(tree)`): its kept
-/// subfolders, its remainder, and at the root the three outside boxes.
-pub fn level(tree: &VolumeTree, kids: &[Vec<u32>], dir: u32) -> Vec<MapBox> {
+/// subfolders, its remainder, and at the root the three outside boxes plus,
+/// when the volume's `used` bytes exceed the tree's total by more than
+/// 1 %, a "not in snapshot" box for the difference (space no file record
+/// accounts for, or written after the snapshot's MFT read).
+pub fn level(tree: &VolumeTree, kids: &[Vec<u32>], dir: u32, used: u64) -> Vec<MapBox> {
     let Some(d) = tree.dirs.get(dir as usize) else {
         return Vec::new();
     };
@@ -107,8 +112,22 @@ pub fn level(tree: &VolumeTree, kids: &[Vec<u32>], dir: u32) -> Vec<MapBox> {
                 kind: BoxKind::Outside,
             });
         }
+        let gap = used.saturating_sub(tree.total_allocated);
+        if u128::from(gap) * 100 > u128::from(used) {
+            out.push(MapBox {
+                id: NOT_IN_SNAPSHOT_ID,
+                label: "not in snapshot".into(),
+                size: gap,
+                kind: BoxKind::Outside,
+            });
+        }
     }
     out
+}
+
+/// A volume's used bytes: total − free.
+pub fn volume_used(total: u64, free: u64) -> u64 {
+    total.saturating_sub(free)
 }
 
 /// The zoom stack: folder ids from the root to the shown folder.
@@ -235,7 +254,7 @@ mod tests {
         let t = tree();
         let k = children(&t);
         assert_eq!(k[1], vec![4, 3], "largest first");
-        let boxes = level(&t, &k, 0);
+        let boxes = level(&t, &k, 0, t.total_allocated + 1);
         let ids: Vec<u32> = boxes.iter().map(|b| b.id).collect();
         assert_eq!(
             ids,
@@ -252,10 +271,43 @@ mod tests {
         assert_eq!(boxes[0].kind, BoxKind::Folder { zoomable: true });
         assert_eq!(boxes[1].kind, BoxKind::Folder { zoomable: false });
         let sum: u64 = boxes.iter().map(|b| b.size).sum();
-        assert_eq!(sum, t.total_allocated, "reaches the volume's used total");
-        let inner = level(&t, &k, 1);
+        assert_eq!(sum, t.total_allocated, "within 1 %: no gap box");
+        let inner = level(&t, &k, 1, 1_000);
         assert!(inner.iter().all(|b| b.kind != BoxKind::Outside));
         assert_eq!(inner.iter().map(|b| b.size).sum::<u64>(), 60);
+    }
+
+    #[test]
+    fn root_level_shows_used_space_missing_from_the_snapshot() {
+        let t = tree();
+        let k = children(&t);
+        let used = t.total_allocated + 65;
+        let boxes = level(&t, &k, 0, used);
+        let gap = boxes.last().unwrap();
+        assert_eq!(gap.id, NOT_IN_SNAPSHOT_ID);
+        assert_eq!(gap.kind, BoxKind::Outside);
+        assert_eq!(gap.size, 65);
+        assert_eq!(
+            boxes.iter().map(|b| b.size).sum::<u64>(),
+            used,
+            "reaches used"
+        );
+        let under = level(&t, &k, 0, t.total_allocated / 2);
+        assert!(
+            under.iter().all(|b| b.id != NOT_IN_SNAPSHOT_ID),
+            "snapshot over used"
+        );
+        assert!(
+            boxes[..boxes.len() - 1]
+                .iter()
+                .all(|b| b.id != NOT_IN_SNAPSHOT_ID)
+        );
+    }
+
+    #[test]
+    fn map_used_is_volume_total_minus_free() {
+        assert_eq!(volume_used(1_000, 240), 760);
+        assert_eq!(volume_used(100, 200), 0, "never negative");
     }
 
     #[test]
