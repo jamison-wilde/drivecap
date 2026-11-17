@@ -440,8 +440,10 @@ fn nonresident_header_end(attr: &[u8]) -> Result<usize, MftError> {
 /// Sizes from a non-resident attribute's header; `None` for a fragment
 /// that does not start at VCN 0 (its size fields are not meaningful).
 ///
-/// A sparse or compressed stream must carry `total_allocated` (a 72-byte
-/// header); one whose header is shorter is malformed.
+/// A sparse or compressed stream's `total_allocated` is read only when
+/// the header (up to the name, or the runlist when unnamed) is at least
+/// 72 bytes long; a shorter header falls back to `allocated_length` rather
+/// than reading the name or runlist as a size.
 fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     if u64_at(attr, 16)? != 0 {
         return Ok(None);
@@ -452,10 +454,7 @@ fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     let header_end = nonresident_header_end(attr)?;
     let mut allocated = u64_at(attr, 40)?;
     let real = u64_at(attr, 48)?;
-    if sparse || compressed {
-        if header_end < NONRES_HEADER_WITH_TOTAL {
-            return Err(MftError::BadAttribute { offset: 0 });
-        }
+    if (sparse || compressed) && header_end >= NONRES_HEADER_WITH_TOTAL {
         allocated = u64_at(attr, 64)?;
     }
     Ok(Some(DataSize {
@@ -897,38 +896,34 @@ mod tests {
     }
 
     #[test]
-    fn named_sparse_stream_with_64_byte_header_is_bad_attribute() {
+    fn named_sparse_stream_with_64_byte_header_skips_total_allocated() {
         // No total_allocated field: the name sits at +64, where a naive read
         // of total_allocated would pick up the name's UTF-16 as bytes.
-        let r = RecordBuilder::file()
-            .nonresident_data(NonResident {
-                name: "$Bad",
-                allocated: 1 << 40,
-                real: 1 << 40,
-                flags: 0x8000,
-                total_allocated: None,
-                ..NonResident::default()
-            })
-            .build();
-        assert!(matches!(
-            parse_record(&r, 8, &GEO),
-            Err(MftError::BadAttribute { .. })
-        ));
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            name: "$Bad",
+            allocated: 1 << 30,
+            real: 1 << 40,
+            flags: 0x8000,
+            total_allocated: None,
+            ..NonResident::default()
+        }));
+        assert_eq!(
+            r.other_allocated,
+            1 << 30,
+            "allocated_length, not name bytes"
+        );
     }
 
     #[test]
-    fn unnamed_sparse_stream_with_64_byte_header_is_bad_attribute() {
-        let r = RecordBuilder::file()
-            .nonresident_data(NonResident {
-                flags: 0x8000,
-                total_allocated: None,
-                ..NonResident::default()
-            })
-            .build();
-        assert!(matches!(
-            parse_record(&r, 8, &GEO),
-            Err(MftError::BadAttribute { .. })
-        ));
+    fn unnamed_sparse_stream_with_64_byte_header_skips_total_allocated() {
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            flags: 0x8000,
+            total_allocated: None,
+            ..NonResident::default()
+        }));
+        let d = r.data.expect("record still parses");
+        assert!(d.sparse);
+        assert_eq!(d.allocated, 8192, "falls back to allocated_length");
     }
 
     #[test]

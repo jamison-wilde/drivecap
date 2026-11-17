@@ -9,22 +9,23 @@
 //! Accounting — every footprint lands in exactly one of:
 //! - a folder's subtree ([`DirEntry::allocated`], rolled up to the root);
 //! - [`VolumeTree::metadata_bytes`]: records 0–23 (the NTFS metafiles,
-//!   `$BadClus` included), root-level `$`-prefixed names and everything
-//!   beneath them (`$Extend\…`);
+//!   `$BadClus` included) and everything beneath them (`$Extend\…`);
+//!   root-level `$` folders such as `$Recycle.Bin` are ordinary folders;
+//! - [`VolumeTree::other_users_bytes`]: other accounts' profiles and
+//!   recycle bins;
 //! - [`VolumeTree::unresolved_bytes`]: records whose parent chain is
 //!   missing, not a directory or cyclic (the volume changed while it was
 //!   read), and stale extension records.
 //!
-//! Other users' bytes stay in their ancestors' subtree totals (`Users`, the
-//! root) and are also reported as [`VolumeTree::other_users_bytes`]; their
-//! folders and files never appear by name.
+//! Other users' bytes are in no folder's total (`Users` holds only what
+//! is visible); their folders and files never appear by name.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::mft::FileRecord;
-use crate::privacy::is_other_user_profile_under;
+use crate::privacy::{is_other_user_profile_under, is_other_user_recycle_bin};
 
 /// MFT index of the volume's root directory.
 pub const ROOT_REF: u64 = 5;
@@ -37,6 +38,9 @@ pub struct BuildOpts {
     /// The owner's full profile path (e.g. `C:\Users\slain`); every other
     /// profile is aggregated. `None` aggregates every profile.
     pub owner_profile: Option<String>,
+    /// The owner's account SID (`S-1-5-21-…`); every other account's
+    /// `$Recycle.Bin\<SID>` is aggregated. `None` aggregates every bin.
+    pub owner_sid: Option<String>,
     /// Folders below this subtree size are pruned (unless shallow enough).
     pub floor_bytes: u64,
     /// Folders at or above this depth (root = 0) are always kept.
@@ -51,6 +55,7 @@ impl Default for BuildOpts {
     fn default() -> Self {
         BuildOpts {
             owner_profile: None,
+            owner_sid: None,
             floor_bytes: 64 << 20,
             always_depth: 2,
             max_entries: 20_000,
@@ -68,12 +73,36 @@ pub struct DirFlags {
     pub has_git_dir: bool,
     /// The folder's parent is named `.worktrees` or `worktrees`.
     pub under_worktrees_dir: bool,
+    /// The folder holds a project marker file (`Cargo.toml`,
+    /// `package.json`, `build.gradle[.kts]`, `settings.gradle`, `pom.xml`,
+    /// `CMakeLists.txt`, `pubspec.yaml`, `*.sln`, `*.csproj`), so its
+    /// `target` / `build` / `node_modules` child is build output.
+    pub has_project_marker: bool,
+}
+
+/// File names that mark a folder as a project root.
+const PROJECT_MARKERS: [&str; 8] = [
+    "cargo.toml",
+    "package.json",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "pom.xml",
+    "cmakelists.txt",
+    "pubspec.yaml",
+];
+const PROJECT_MARKER_EXTS: [&str; 2] = [".sln", ".csproj"];
+
+fn is_project_marker(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    PROJECT_MARKERS.contains(&n.as_str()) || PROJECT_MARKER_EXTS.iter().any(|e| n.ends_with(e))
 }
 
 impl DirFlags {
     const GIT_FILE: u8 = 1;
     const GIT_DIR: u8 = 2;
     const UNDER_WORKTREES: u8 = 4;
+    const PROJECT_MARKER: u8 = 8;
 
     /// No flag is set.
     pub fn is_empty(&self) -> bool {
@@ -85,6 +114,7 @@ impl DirFlags {
         bit(self.has_git_file, Self::GIT_FILE)
             | bit(self.has_git_dir, Self::GIT_DIR)
             | bit(self.under_worktrees_dir, Self::UNDER_WORKTREES)
+            | bit(self.has_project_marker, Self::PROJECT_MARKER)
     }
 
     fn from_bits(b: u8) -> Self {
@@ -92,6 +122,7 @@ impl DirFlags {
             has_git_file: b & Self::GIT_FILE != 0,
             has_git_dir: b & Self::GIT_DIR != 0,
             under_worktrees_dir: b & Self::UNDER_WORKTREES != 0,
+            has_project_marker: b & Self::PROJECT_MARKER != 0,
         }
     }
 }
@@ -152,13 +183,13 @@ pub struct VolumeTree {
     pub dirs: Vec<DirEntry>,
     /// Largest files (other users' excluded), largest first.
     pub top_files: Vec<FileEntry>,
-    /// NTFS metafiles and root-level `$` entries.
+    /// NTFS metafiles (records 0–23 and their contents).
     pub metadata_bytes: u64,
-    /// Other accounts' profiles (also inside their ancestors' totals).
+    /// Other accounts' profiles and recycle bins (in no folder's total).
     pub other_users_bytes: u64,
     /// Records that could not be placed in the tree.
     pub unresolved_bytes: u64,
-    /// Root subtree + metadata + unresolved.
+    /// Root subtree + metadata + other users + unresolved.
     pub total_allocated: u64,
 }
 
@@ -230,10 +261,6 @@ fn footprint(rec: &FileRecord) -> u64 {
         .saturating_add(rec.other_allocated)
 }
 
-fn is_metadata_name(name: &str) -> bool {
-    name.starts_with('$')
-}
-
 /// Collects one volume's records; see the module docs.
 pub struct TreeBuilder {
     label: String,
@@ -288,7 +315,7 @@ impl TreeBuilder {
             unresolved: self.merge_extensions(),
             ..Accounts::default()
         };
-        let infos = self.classify_dirs(opts.owner_profile.as_deref());
+        let infos = self.classify_dirs(opts);
         let mut sums = self.sum_records(&infos, &mut acc);
         self.roll_up(&infos, &mut sums);
         let kept = prune(&infos, &sums, opts);
@@ -303,6 +330,7 @@ impl TreeBuilder {
             unresolved_bytes: acc.unresolved,
             total_allocated: root_bytes
                 .saturating_add(acc.metadata)
+                .saturating_add(acc.other_users)
                 .saturating_add(acc.unresolved),
         }
     }
@@ -327,7 +355,7 @@ impl TreeBuilder {
 
     /// Class and depth of every directory reachable from the root; the
     /// root is synthesized when its record is missing.
-    fn classify_dirs(&self, owner: Option<&str>) -> HashMap<u64, DirInfo> {
+    fn classify_dirs(&self, opts: &BuildOpts) -> HashMap<u64, DirInfo> {
         let mut infos: HashMap<u64, DirInfo> = HashMap::new();
         infos.insert(
             ROOT_REF,
@@ -369,7 +397,7 @@ impl TreeBuilder {
                 }
             };
             for &r in chain.iter().rev() {
-                info = self.child_info(r, info, owner);
+                info = self.child_info(r, info, opts);
                 infos.insert(r, info);
             }
         }
@@ -377,7 +405,7 @@ impl TreeBuilder {
     }
 
     /// A directory's class from its parent's.
-    fn child_info(&self, r: u64, parent: DirInfo, owner: Option<&str>) -> DirInfo {
+    fn child_info(&self, r: u64, parent: DirInfo, opts: &BuildOpts) -> DirInfo {
         let depth = parent.depth + 1;
         let (parent_ref, name) = match self.nodes.get(&r).and_then(|n| n.link.as_ref()) {
             Some((p, n)) => (*p, n.as_str()),
@@ -385,8 +413,7 @@ impl TreeBuilder {
         };
         let class = match parent.class {
             Class::Normal if r < FIRST_USER_REF => Class::Metadata,
-            Class::Normal if depth == 1 && is_metadata_name(name) => Class::Metadata,
-            Class::Normal if depth == 2 && self.is_other_profile(parent_ref, name, owner) => {
+            Class::Normal if self.is_other_users(r, parent_ref, name, depth, opts) => {
                 Class::OtherUser
             }
             c => c,
@@ -394,25 +421,39 @@ impl TreeBuilder {
         DirInfo { class, depth }
     }
 
-    /// `<root>\<parent name>\<name>` is another account's profile.
-    fn is_other_profile(&self, parent_ref: u64, name: &str, owner: Option<&str>) -> bool {
-        let Some((_, users)) = self.nodes.get(&parent_ref).and_then(|n| n.link.as_ref()) else {
+    /// The directory `r` (named `name`, at `depth`) is another account's
+    /// profile (a `Users` or `Windows.old*\Users` child) or recycle bin (a
+    /// `$Recycle.Bin` child named by a SID).
+    fn is_other_users(
+        &self,
+        r: u64,
+        parent_ref: u64,
+        name: &str,
+        depth: u32,
+        opts: &BuildOpts,
+    ) -> bool {
+        let Some((_, parent_name)) = self.nodes.get(&parent_ref).and_then(|n| n.link.as_ref())
+        else {
             return false;
         };
-        let path = join(&join(&self.label, users), name);
-        is_other_user_profile_under(&self.label, &path, owner)
+        if depth == 2 && parent_name.eq_ignore_ascii_case("$recycle.bin") {
+            return is_other_user_recycle_bin(name, opts.owner_sid.as_deref());
+        }
+        (depth == 2 || depth == 3)
+            && parent_name.eq_ignore_ascii_case("users")
+            && is_other_user_profile_under(
+                &self.label,
+                &self.path_of(r),
+                opts.owner_profile.as_deref(),
+            )
     }
 
-    /// Class of a file: its parent directory's, or metadata for a
-    /// root-level `$` name.
+    /// Class of a file: its parent directory's.
     fn file_class(&self, node: &Node, infos: &HashMap<u64, DirInfo>) -> (Class, Option<u64>) {
-        let Some((p, name)) = &node.link else {
+        let Some((p, _)) = &node.link else {
             return (Class::Unresolved, None);
         };
         match infos.get(p) {
-            Some(i) if i.class == Class::Normal && i.depth == 0 && is_metadata_name(name) => {
-                (Class::Metadata, None)
-            }
             Some(i) => (i.class, Some(*p)),
             None => (Class::Unresolved, None),
         }
@@ -436,10 +477,8 @@ impl TreeBuilder {
             let fp = node.footprint;
             match (class, into) {
                 (Class::Metadata, _) => acc.metadata = acc.metadata.saturating_add(fp),
-                (Class::Normal | Class::OtherUser, Some(d)) => {
-                    if class == Class::OtherUser {
-                        acc.other_users = acc.other_users.saturating_add(fp);
-                    }
+                (Class::OtherUser, _) => acc.other_users = acc.other_users.saturating_add(fp),
+                (Class::Normal, Some(d)) => {
                     let s = sums.entry(d).or_default();
                     s.allocated = s.allocated.saturating_add(fp);
                     s.files += u64::from(is_file);
@@ -450,11 +489,12 @@ impl TreeBuilder {
         sums
     }
 
-    /// Add every placed directory's sum into its ancestors, deepest first.
+    /// Add every visible directory's sum into its ancestors, deepest first
+    /// (other users' bytes are a separate bucket, in no ancestor).
     fn roll_up(&self, infos: &HashMap<u64, DirInfo>, sums: &mut HashMap<u64, Sum>) {
         let mut order: Vec<(u32, u64)> = infos
             .iter()
-            .filter(|(r, i)| matches!(i.class, Class::Normal | Class::OtherUser) && **r != ROOT_REF)
+            .filter(|(r, i)| i.class == Class::Normal && **r != ROOT_REF)
             .map(|(r, i)| (i.depth, *r))
             .collect();
         order.sort_unstable_by(|a, b| b.cmp(a));
@@ -472,17 +512,17 @@ impl TreeBuilder {
     /// Kept directories (sorted parents first) as entries with dense ids.
     fn dir_entries(&self, kept: &[(u64, u32)], sums: &HashMap<u64, Sum>) -> Vec<DirEntry> {
         let mut ids: HashMap<u64, u32> = HashMap::with_capacity(kept.len());
-        let mut git: HashMap<u64, (bool, bool)> = HashMap::new();
+        // Child facts per parent: (.git file, .git dir, project marker).
+        let mut facts: HashMap<u64, (bool, bool, bool)> = HashMap::new();
         for n in self.nodes.values() {
-            if let Some((p, name)) = &n.link
-                && name.eq_ignore_ascii_case(".git")
-            {
-                let g = git.entry(*p).or_default();
-                if n.is_dir {
-                    g.1 = true;
-                } else {
-                    g.0 = true;
-                }
+            let Some((p, name)) = &n.link else { continue };
+            let git = name.eq_ignore_ascii_case(".git");
+            let marker = !n.is_dir && is_project_marker(name);
+            if git || marker {
+                let g = facts.entry(*p).or_default();
+                g.0 |= git && !n.is_dir;
+                g.1 |= git && n.is_dir;
+                g.2 |= marker;
             }
         }
         let mut out = Vec::with_capacity(kept.len());
@@ -496,7 +536,8 @@ impl TreeBuilder {
                 .and_then(|(p, _)| self.nodes.get(p))
                 .and_then(|n| n.link.as_ref())
                 .map(|(_, n)| n.as_str());
-            let (has_git_file, has_git_dir) = git.get(&r).copied().unwrap_or_default();
+            let (has_git_file, has_git_dir, has_project_marker) =
+                facts.get(&r).copied().unwrap_or_default();
             let s = sums.get(&r).copied().unwrap_or_default();
             out.push(DirEntry {
                 id,
@@ -510,6 +551,7 @@ impl TreeBuilder {
                     under_worktrees_dir: parent_name.is_some_and(|n| {
                         n.eq_ignore_ascii_case(".worktrees") || n.eq_ignore_ascii_case("worktrees")
                     }),
+                    has_project_marker,
                 },
             });
         }
@@ -769,13 +811,23 @@ mod tests {
         );
         assert_eq!(
             t.metadata_bytes,
-            4096 + 64 + (1 << 20) + 1000 + 5 + 300,
-            "records 0-23, root-level $ names and their contents"
+            4096 + 64 + (1 << 20) + 1000,
+            "records 0-23 and everything under them ($Extend)"
         );
-        assert_eq!(size(&t, r"C:\"), 3, "metadata never summed as folder data");
-        assert!(t.dirs.iter().all(|d| !d.name.starts_with('$')));
-        assert!(t.top_files.iter().all(|f| f.path == r"C:\real.txt"));
-        assert_eq!(t.total_allocated, t.metadata_bytes + 3);
+        assert_eq!(
+            size(&t, r"C:\"),
+            308,
+            "root-level $ user folders are ordinary folders; metafiles never summed"
+        );
+        assert!(get(&t, r"C:\$Extend").is_none());
+        assert_eq!(size(&t, r"C:\$Recycle.Bin"), 300);
+        assert!(
+            t.top_files
+                .iter()
+                .any(|f| f.path == r"C:\$Recycle.Bin\deleted.bin")
+        );
+        assert!(t.top_files.iter().all(|f| !f.path.contains("$UsnJrnl")));
+        assert_eq!(t.total_allocated, t.metadata_bytes + 308);
     }
 
     #[test]
@@ -863,7 +915,13 @@ mod tests {
         };
         let t = build(profiles(), &opts);
         assert_eq!(t.other_users_bytes, 1520, "bob and C:\\Users\\Me");
-        assert_eq!(size(&t, r"C:\Users"), 1530, "bytes stay in Users");
+        assert_eq!(
+            size(&t, r"C:\Users"),
+            10,
+            "other users are their own bucket"
+        );
+        assert_eq!(size(&t, r"C:\"), 10);
+        assert_eq!(t.total_allocated, 1530);
         assert!(get(&t, r"C:\Users\Public").is_some());
         for gone in ["bob", "Secret Plans", "Me"] {
             assert!(t.dirs.iter().all(|d| d.name != gone), "{gone} hidden");
@@ -891,6 +949,84 @@ mod tests {
                 .iter()
                 .any(|f| f.path == r"C:\Users\Me\mine.txt")
         );
+    }
+
+    #[test]
+    fn windows_old_profiles_aggregated() {
+        let opts = BuildOpts {
+            owner_profile: Some(r"C:\Users\me".into()),
+            ..keep_all()
+        };
+        let t = build(
+            vec![
+                root(),
+                dir(30, ROOT_REF, "Windows.old"),
+                dir(31, 30, "Users"),
+                dir(32, 31, "bob"),
+                dir(33, 32, "Videos"),
+                file(40, 33, "bob-holiday.mp4", 9000),
+                dir(34, 31, "Public"),
+                file(41, 34, "pub.txt", 1),
+                dir(35, 30, "Windows"),
+                file(42, 35, "old.dll", 50),
+            ],
+            &opts,
+        );
+        assert_eq!(t.other_users_bytes, 9000);
+        assert!(t.dirs.iter().all(|d| d.name != "bob" && d.name != "Videos"));
+        assert!(t.top_files.iter().all(|f| !f.path.contains("bob")));
+        assert_eq!(size(&t, r"C:\Windows.old"), 51);
+        assert!(get(&t, r"C:\Windows.old\Users\Public").is_some());
+    }
+
+    #[test]
+    fn recycle_bin_other_sids_aggregated() {
+        let recs = vec![
+            root(),
+            dir(30, ROOT_REF, "$Recycle.Bin"),
+            dir(31, 30, "S-1-5-21-1-2-3-1000"),
+            file(40, 31, "$RMINE.docx", 100),
+            dir(32, 30, "S-1-5-21-1-2-3-1001"),
+            file(41, 32, "$RBOB.docx", 700),
+            dir(33, 30, "S-1-5-18"),
+            file(42, 33, "$RSYS.bin", 5),
+        ];
+        let mine = BuildOpts {
+            owner_sid: Some("S-1-5-21-1-2-3-1000".into()),
+            ..keep_all()
+        };
+        let t = build(recs.clone(), &mine);
+        assert_eq!(t.other_users_bytes, 700);
+        assert_eq!(size(&t, r"C:\$Recycle.Bin"), 105);
+        assert!(get(&t, r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1000").is_some());
+        assert!(t.dirs.iter().all(|d| d.name != "S-1-5-21-1-2-3-1001"));
+        assert!(t.top_files.iter().all(|f| !f.path.contains("BOB")));
+
+        let unknown = build(recs, &keep_all());
+        assert_eq!(unknown.other_users_bytes, 800, "no owner SID: fail closed");
+    }
+
+    #[test]
+    fn project_marker_flag_set_on_parent() {
+        let t = build(
+            vec![
+                root(),
+                dir(30, ROOT_REF, "dev"),
+                dir(31, 30, "rusty"),
+                file(40, 31, "Cargo.toml", 1),
+                dir(32, 31, "target"),
+                dir(33, 30, "dotnet"),
+                file(41, 33, "App.SLN", 1),
+                dir(34, 30, "notes"),
+                file(42, 34, "build.txt", 1),
+            ],
+            &keep_all(),
+        );
+        let flags = |p: &str| get(&t, p).expect(p).flags;
+        assert!(flags(r"C:\dev\rusty").has_project_marker);
+        assert!(!flags(r"C:\dev\rusty\target").has_project_marker);
+        assert!(flags(r"C:\dev\dotnet").has_project_marker);
+        assert!(!flags(r"C:\dev\notes").has_project_marker);
     }
 
     fn deep() -> Vec<FileRecord> {
@@ -1004,7 +1140,8 @@ mod tests {
             DirFlags {
                 has_git_file: true,
                 has_git_dir: false,
-                under_worktrees_dir: true
+                under_worktrees_dir: true,
+                has_project_marker: false
             }
         );
         assert!(flags(r"C:\dev\.worktrees\old").under_worktrees_dir);
@@ -1020,9 +1157,10 @@ mod tests {
             has_git_file: true,
             has_git_dir: false,
             under_worktrees_dir: true,
+            has_project_marker: true,
         };
         let s = serde_json::to_string(&f).expect("ser");
-        assert_eq!(s, "5");
+        assert_eq!(s, "13");
         assert_eq!(serde_json::from_str::<DirFlags>(&s).expect("de"), f);
     }
 }

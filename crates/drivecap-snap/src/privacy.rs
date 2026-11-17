@@ -6,7 +6,17 @@
 //! A profile is any `<volume root>\Users\<name>` directory, on any volume
 //! (the owner's own profile may live on another volume, or carry a renamed
 //! account's old name), except the shared `Public` / `Default` /
-//! `All Users` / `Default User` entries.
+//! `All Users` / `Default User` entries. An old profile left by a Windows
+//! upgrade, `<volume root>\Windows.old*\Users\<name>`, is a profile too; the
+//! owner's own old profile is aggregated as well (fails closed).
+//!
+//! In `$Recycle.Bin`, each account's bin is a folder named by its SID; a
+//! `S-1-5-21-…` bin other than the owner's SID is another user's
+//! ([`is_other_user_recycle_bin`]).
+//!
+//! Known limit: the rule is path-shaped. A profile relocated outside
+//! `Users` (`ProfileImagePath` set to, say, `D:\Profiles\bob`) is not
+//! recognised and shows as ordinary folders.
 
 /// `Users` children that are shared, not an account's profile.
 const SHARED_PROFILES: [&str; 4] = ["public", "default", "all users", "default user"];
@@ -30,12 +40,24 @@ fn volume_root(path: &str) -> Option<&str> {
     (guid.len() > 6 && guid[..6].eq_ignore_ascii_case("volume")).then(|| &path[..4 + end])
 }
 
+/// Whether a `$Recycle.Bin` child named `name` is another account's bin:
+/// a `S-1-5-21-…` (local or domain account) SID other than `owner_sid`
+/// (case-insensitive). With no known owner every account's bin is.
+pub fn is_other_user_recycle_bin(name: &str, owner_sid: Option<&str>) -> bool {
+    let is_account_sid = name
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("s-1-5-21-"));
+    is_account_sid && owner_sid.is_none_or(|o| !o.eq_ignore_ascii_case(name))
+}
+
 /// Whether `path` is another account's profile directory, relative to the
 /// volume whose root is shown as `root` (a mount label such as `C:\` or a
 /// folder mount such as `C:\dev\`).
 ///
-/// `path` must be exactly `<root>\Users\<name>` (case-insensitive); with no
-/// known owner every non-shared profile is treated as another user's.
+/// `path` must be exactly `<root>\Users\<name>` or
+/// `<root>\Windows.old*\Users\<name>` (case-insensitive); with no known
+/// owner every non-shared profile is treated as another user's. An old
+/// profile under `Windows.old*` never matches the owner.
 pub fn is_other_user_profile_under(root: &str, path: &str, owner_profile: Option<&str>) -> bool {
     let root = normalize(root);
     let p = normalize(path);
@@ -45,19 +67,22 @@ pub fn is_other_user_profile_under(root: &str, path: &str, owner_profile: Option
     let Some(rest) = rest.strip_prefix('\\') else {
         return false;
     };
-    let mut parts = rest.split('\\');
-    let (Some(users), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
+    let parts: Vec<&str> = rest.split('\\').collect();
+    let (old, users, name) = match parts.as_slice() {
+        [users, name] => (false, *users, *name),
+        [top, users, name] if top.starts_with("windows.old") => (true, *users, *name),
+        _ => return false,
     };
     if users != "users" || name.is_empty() || SHARED_PROFILES.contains(&name) {
         return false;
     }
-    owner_profile.is_none_or(|o| normalize(o) != p)
+    old || owner_profile.is_none_or(|o| normalize(o) != p)
 }
 
 /// Whether `path` (a full path whose root is a drive letter `X:\…` or a
 /// volume GUID path `\\?\Volume{…}\…`) is another account's profile
-/// directory: `<root>\Users\<name>`, case-insensitive, not the owner's and
+/// directory: `<root>\Users\<name>` or `<root>\Windows.old*\Users\<name>`,
+/// case-insensitive, not the owner's and
 /// not `Public` / `Default` / `All Users` / `Default User`.
 ///
 /// `owner_profile` is the owner's full profile path (e.g. `D:\Users\me`);
@@ -107,6 +132,39 @@ mod tests {
     #[test]
     fn no_owner_means_every_profile_is_other() {
         assert!(is_other_user_profile(r"C:\Users\me", None));
+    }
+
+    #[test]
+    fn windows_old_profiles_are_other() {
+        let owner = Some(r"C:\Users\me");
+        assert!(is_other_user_profile(r"C:\Windows.old\Users\bob", owner));
+        assert!(is_other_user_profile(
+            r"C:\WINDOWS.OLD.000\Users\bob",
+            owner
+        ));
+        assert!(
+            is_other_user_profile(r"C:\Windows.old\Users\me", owner),
+            "the owner's old profile fails closed"
+        );
+        assert!(!is_other_user_profile(
+            r"C:\Windows.old\Users\Public",
+            owner
+        ));
+        assert!(!is_other_user_profile(r"C:\Other\Users\bob", owner));
+        assert!(!is_other_user_profile(r"C:\Windows.old\Users", owner));
+    }
+
+    #[test]
+    fn recycle_bin_sids_of_other_users() {
+        let me = Some("S-1-5-21-111-222-333-1000");
+        assert!(is_other_user_recycle_bin("S-1-5-21-111-222-333-1001", me));
+        assert!(!is_other_user_recycle_bin("s-1-5-21-111-222-333-1000", me));
+        assert!(
+            is_other_user_recycle_bin("S-1-5-21-111-222-333-1000", None),
+            "no owner: fail closed"
+        );
+        assert!(!is_other_user_recycle_bin("S-1-5-18", me));
+        assert!(!is_other_user_recycle_bin("desktop.ini", None));
     }
 
     #[test]
