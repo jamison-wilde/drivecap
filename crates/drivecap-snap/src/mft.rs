@@ -445,8 +445,11 @@ fn nonresident_header_end(attr: &[u8]) -> Result<usize, MftError> {
 /// A sparse or compressed stream's `total_allocated` is read only when
 /// the header (up to the name, or the runlist when unnamed) is at least
 /// 72 bytes long; a shorter header falls back to `allocated_length` rather
-/// than reading the name or runlist as a size.
-fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
+/// than reading the name or runlist as a size. Without that field the
+/// allocation is taken from the runlist instead: the clusters of its
+/// non-sparse runs × `bytes_per_cluster` (`allocated_length` of a sparse
+/// stream is its whole extent: `$BadClus:$Bad` spans the volume).
+fn nonresident_sizes(attr: &[u8], bytes_per_cluster: u32) -> Result<Option<DataSize>, MftError> {
     if u64_at(attr, 16)? != 0 {
         return Ok(None);
     }
@@ -456,8 +459,12 @@ fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     let header_end = nonresident_header_end(attr)?;
     let mut allocated = u64_at(attr, 40)?;
     let real = u64_at(attr, 48)?;
-    if (sparse || compressed) && header_end >= NONRES_HEADER_WITH_TOTAL {
-        allocated = u64_at(attr, 64)?;
+    if sparse || compressed {
+        allocated = if header_end >= NONRES_HEADER_WITH_TOTAL {
+            u64_at(attr, 64)?
+        } else {
+            runlist_allocated(attr, bytes_per_cluster)?
+        };
     }
     Ok(Some(DataSize {
         allocated,
@@ -468,11 +475,25 @@ fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     }))
 }
 
+/// Bytes on disk of this fragment's runlist: non-sparse clusters ×
+/// `bytes_per_cluster` (saturating).
+fn runlist_allocated(attr: &[u8], bytes_per_cluster: u32) -> Result<u64, MftError> {
+    let runs = attr
+        .get(runlist_offset(attr)?..)
+        .ok_or(MftError::Truncated)?;
+    Ok(parse_runlist(runs)?
+        .iter()
+        .filter(|(lcn, _)| *lcn != SPARSE_LCN)
+        .fold(0u64, |acc, (_, n)| {
+            acc.saturating_add(n.saturating_mul(u64::from(bytes_per_cluster)))
+        }))
+}
+
 /// Sizes from an unnamed `$DATA` attribute (see [`nonresident_sizes`] for
 /// the non-resident case).
-fn parse_data(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
+fn parse_data(attr: &[u8], bytes_per_cluster: u32) -> Result<Option<DataSize>, MftError> {
     if is_nonresident(attr)? {
-        return nonresident_sizes(attr);
+        return nonresident_sizes(attr, bytes_per_cluster);
     }
     let real = u32_at(attr, 16)?;
     resident_value(attr)?;
@@ -520,7 +541,7 @@ pub fn parse_record(
         let unnamed_data = ty == ATTR_DATA && !is_named(attr)?;
         if !unnamed_data
             && is_nonresident(attr)?
-            && let Some(sizes) = nonresident_sizes(attr)?
+            && let Some(sizes) = nonresident_sizes(attr, geo.bytes_per_cluster)?
         {
             other_allocated = other_allocated.saturating_add(sizes.allocated);
         }
@@ -534,7 +555,9 @@ pub fn parse_record(
             ATTR_FILE_NAME if !is_nonresident(attr)? => {
                 names.push(parse_file_name(resident_value(attr)?)?);
             }
-            ATTR_DATA if unnamed_data && data.is_none() => data = parse_data(attr)?,
+            ATTR_DATA if unnamed_data && data.is_none() => {
+                data = parse_data(attr, geo.bytes_per_cluster)?
+            }
             _ => {}
         }
         Ok(())
@@ -909,11 +932,35 @@ mod tests {
             total_allocated: None,
             ..NonResident::default()
         }));
-        assert_eq!(
-            r.other_allocated,
-            1 << 30,
-            "allocated_length, not name bytes"
-        );
+        // The default runlist holds 2 clusters.
+        assert_eq!(r.other_allocated, 8192, "the runlist, not name bytes");
+    }
+
+    #[test]
+    fn bad_clus_style_sparse_stream_counts_only_allocated_runs() {
+        // `$BadClus:$Bad` on a real volume: named, sparse, 64-byte header
+        // (no total_allocated), allocated_length = the whole volume, one
+        // sparse run. It occupies nothing.
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            name: "$Bad",
+            allocated: 549 << 30,
+            real: 549 << 30,
+            flags: 0x8000,
+            total_allocated: None,
+            runlist: &[0x03, 0x00, 0x00, 0x89],
+            ..NonResident::default()
+        }));
+        assert_eq!(r.other_allocated, 0);
+        // A sparse stream with one real run: only that run's clusters.
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            allocated: 1 << 30,
+            flags: 0x8000,
+            total_allocated: None,
+            // 3 clusters at lcn 0x10, then a 0x40-cluster hole.
+            runlist: &[0x11, 0x03, 0x10, 0x01, 0x40],
+            ..NonResident::default()
+        }));
+        assert_eq!(r.data.expect("data").allocated, 3 * 4096);
     }
 
     #[test]
@@ -925,7 +972,7 @@ mod tests {
         }));
         let d = r.data.expect("record still parses");
         assert!(d.sparse);
-        assert_eq!(d.allocated, 8192, "falls back to allocated_length");
+        assert_eq!(d.allocated, 8192, "from the runlist's 2 clusters");
     }
 
     #[test]
