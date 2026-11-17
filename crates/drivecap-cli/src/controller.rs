@@ -280,14 +280,7 @@ impl Controller {
             })
             .collect();
         let mode = self.display_mode();
-        let mut view = build_view(
-            &rows,
-            mode,
-            self.cfg.snooze.label(),
-            self.cfg.level_gaps,
-            now,
-            &self.cfg.timings,
-        );
+        let mut view = build_view(&rows, mode, self.cfg.level_gaps, now, &self.cfg.timings);
         view.pinned = self.cfg.pinned;
         // Only while visible: a hidden card must not redraw every second.
         if self.vis.is_visible() {

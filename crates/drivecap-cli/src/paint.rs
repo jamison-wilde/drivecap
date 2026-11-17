@@ -756,19 +756,21 @@ mod tests {
     }
 
     #[test]
-    fn longest_title_and_countdown_fit_untruncated_at_100pct() {
+    fn titles_and_countdown_fit_untruncated_at_294_and_100pct() {
         let m = Metrics::new(96, 100);
         let fonts = Fonts::new(None, &m).unwrap();
         let tm = GdiMeasure::new(&fonts).unwrap();
-        let title = format!("Snoozed · {}", SnoozeChoice::NextLevel.label());
-        let view = SurfaceView {
-            title: title.clone(),
-            countdown: Some("59m".into()),
-            ..sample_view()
-        };
-        let l = layout::compute(&view, &m, &tm);
-        assert_eq!(l.title.w, tm.width(&title, TextStyle::BodySemibold));
-        assert_eq!(l.countdown.w, tm.width("59m", TextStyle::Small) + 2 * 4);
+        for title in ["Disk space", "Snoozed"] {
+            let view = SurfaceView {
+                title: title.into(),
+                countdown: Some("59m".into()),
+                ..sample_view()
+            };
+            let l = layout::compute(&view, &m, &tm);
+            assert_eq!(l.card.w, 294);
+            assert_eq!(l.title.w, tm.width(title, TextStyle::BodySemibold));
+            assert_eq!(l.countdown.w, tm.width("59m", TextStyle::Small) + 2 * 4);
+        }
     }
 
     #[test]

@@ -172,11 +172,11 @@ fn row_view(r: &RowInput, level_gaps: bool, now: u64) -> RowView {
 
 /// Builds the card's view. Rows sort worst zone first (snoozed rows by
 /// their underlying zone), then by free space ascending, then label.
-/// `snooze_label` is the configured duration for the all-snoozed title.
+/// The title is "Snoozed" while every at-risk volume is snoozed (rows
+/// carry their own snooze text), else "Disk space".
 pub fn build_view(
     rows: &[RowInput],
     mode: Mode,
-    snooze_label: &str,
     level_gaps: bool,
     now: u64,
     t: &Timings,
@@ -205,7 +205,7 @@ pub fn build_view(
     let worst = awake.iter().map(|a| a.zone).min();
 
     let title = if all_snoozed {
-        format!("Snoozed · {snooze_label}")
+        "Snoozed".to_owned()
     } else {
         "Disk space".to_owned()
     };
@@ -296,14 +296,7 @@ mod tests {
         }
 
         fn view(&self, mode: Mode) -> SurfaceView {
-            build_view(
-                &self.inputs(),
-                mode,
-                "10 min",
-                true,
-                NOW,
-                &Timings::default(),
-            )
+            build_view(&self.inputs(), mode, true, NOW, &Timings::default())
         }
     }
 
@@ -364,7 +357,6 @@ mod tests {
         let v = build_view(
             &fx.inputs(),
             Mode::Expanded,
-            "10 min",
             false,
             NOW,
             &Timings::default(),
@@ -446,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn title_when_all_snoozed() {
+    fn title_all_snoozed_is_plain() {
         let fx = Fixture::new(vec![
             alert(Some(80 * GIB)),
             snoozed(15 * GIB, SnoozeChoice::OneHour),
@@ -454,12 +446,11 @@ mod tests {
         let v = build_view(
             &fx.inputs(),
             Mode::Minimized,
-            "1 h",
             true,
             NOW,
             &Timings::default(),
         );
-        assert_eq!(v.title, "Snoozed · 1 h");
+        assert_eq!(v.title, "Snoozed");
         assert!(v.snooze_all_active);
         assert!(v.rows.is_empty(), "minimized + all snoozed → header only");
 
@@ -513,7 +504,6 @@ mod tests {
         let v = build_view(
             &fx.inputs(),
             Mode::Expanded,
-            "10 min",
             true,
             later,
             &Timings::default(),
