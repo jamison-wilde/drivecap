@@ -49,7 +49,8 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 ### Volumes (decided)
 
 - **Default set:** internal fixed volumes. USB sticks **and USB HDDs** excluded (USB HDDs report `DRIVE_FIXED`; detect bus type via `IOCTL_STORAGE_QUERY_PROPERTY` → `BusTypeUsb`).
-- **Extra:** mount points (e.g. `C:\dev`) and network folders. A configured path that is not actually a separate volume collapses into its parent volume's row (no double counting). Note: on the dev machine `C:\dev` currently reports C:'s free space.
+- **Extra:** mount points (e.g. `C:\dev`) and network folders. A configured path that is not actually a separate volume collapses into its parent volume's row (no double counting). A junction or symlink resolves to its target's volume.
+- **Folder mounts:** a volume mounted only in a folder (no drive letter, e.g. `C:\dev`) is enumerated like a lettered one, labelled by its path, and follows the same default rules (internal fixed → watched). (User, 2026-11-16.)
 - **Per-volume rules:** threshold / step / dire in GB, or `enabled: false`. GB only — % fails on both 4 TB and 128 GB drives.
 - **Keying:** by **volume GUID** (`\\?\Volume{…}\`, `GetVolumeNameForVolumeMountPointW`) so a rule follows a USB device across letters. GUID is per-machine (fine). Config stores the GUID plus a human label (`"E: SanDisk 64GB"`) for readability; match on GUID only. Network folders have no GUID → keyed by path. A UI/menu path to add a rule from a list of connected volumes (no GUID typing).
 

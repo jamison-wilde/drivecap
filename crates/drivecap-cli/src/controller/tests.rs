@@ -599,6 +599,21 @@ fn rescan_selecting_volume_marks_it_watched() {
 }
 
 #[test]
+fn folder_mounted_volume_is_named_by_its_path_in_the_volumes_menu() {
+    let mut c = Controller::new(Config::default(), true, T0);
+    let dev = VolumeInfo {
+        id: VolumeId(r"\\?\Volume{d}\".into()),
+        root: r"C:\dev\".into(),
+        letter: String::new(),
+        label: r"C:\dev".into(),
+        ..c_info("C:")
+    };
+    scan(&mut c, vec![c_info("C:"), dev], T0);
+    let labels: Vec<String> = c.connected_volumes().into_iter().map(|v| v.1).collect();
+    assert_eq!(labels, ["C: Windows", r"C:\dev"]);
+}
+
+#[test]
 fn toggle_volume_enables_connected_but_unselected() {
     let mut c = Controller::new(Config::default(), true, T0);
     let raw = raw_of(&c_info("C:"));

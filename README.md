@@ -38,9 +38,11 @@ tight, and stays out of your way the rest of the time.
 - **Sensible defaults.** Internal drives are watched out of the box. USB
   sticks and USB hard drives are left out unless you opt them in, and a
   rule follows a drive across drive letters.
-- **Network folders and mount points.** Add them by path. Shares are
-  checked on a background thread, so a dead share shows `?` instead of
-  freezing anything.
+- **Folder mounts, junctions and network folders.** A drive mounted in a
+  folder (like `C:\dev`) is listed and watched like any other. Add other
+  paths in `extraPaths`: a junction or symlink counts against the drive it
+  points to. Shares are checked on a background thread, so a dead share
+  shows `?` instead of freezing anything.
 - **Tray icon.** Its colour shows the worst drive at a glance. Click it
   to see every drive.
 - Light and dark mode, high-DPI and multi-monitor aware. Per-user install,
@@ -105,7 +107,7 @@ kept.
 | Where | What |
 |---|---|
 | Tray icon, left-click | Show the card with every drive. Click again to hide it (a pinned card stays). |
-| Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch), Font…, Edit config.json, Quit drivecap |
+| Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch, including drives mounted in a folder such as `C:\dev`), Font…, Edit config.json, Quit drivecap |
 | Card header countdown (`42s`) | Time until the next free-space check. Click it to check every drive now. |
 | Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
 | Card header **Zz** | Snooze every drive that needs attention and hide the card. Click again to wake them. |
@@ -139,7 +141,7 @@ drivecap keeps running on its previous settings and logs a warning.
     // Per-drive overrides, matched by volume ID; "label" is just for you.
     { "id": "\\\\?\\Volume{…}\\", "label": "E: SanDisk 64GB", "thresholdGb": 8, "enabled": true }
   ],
-  "extraPaths": ["C:\\dev", "\\\\nas\\builds"],   // mount points and network folders
+  "extraPaths": ["C:\\work", "\\\\nas\\builds"],  // junctions, mount points, network folders
   "includeUsb": false,
   "pollIntervalSecs": 60,
   "idleOpacityPct": 50,
