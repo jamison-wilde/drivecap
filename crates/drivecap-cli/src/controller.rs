@@ -32,7 +32,7 @@ use crate::visibility::{Phase, ShowReason, Visibility};
 use crate::volumes::{RawVolume, VolumeInfo, VolumeKind};
 
 mod quiet;
-use quiet::{AllWindow, Quiet};
+use quiet::Quiet;
 
 /// Periodic volume rescan interval.
 pub const RESCAN_INTERVAL_MS: u64 = 300_000;
@@ -277,10 +277,9 @@ impl Controller {
         }
         // Presenting and snooze-all both over (or the option switched
         // off): one catch-up for what still applies.
-        let dire_breaks = self.cfg.dire_breaks_snooze;
         if was_silenced
             && !self.silenced()
-            && let Some(reason) = self.quiet.catch_up(&mut self.vols, dire_breaks, now)
+            && let Some(reason) = self.quiet.catch_up(&mut self.vols, now)
         {
             self.show(reason, now);
         }
@@ -443,9 +442,14 @@ impl Controller {
     fn on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
         let snoozed = self.vols.is_snoozed(id, now);
         let dire_breaks = ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze;
+        if matches!(ev, AlertEvent::Crossing | AlertEvent::EnteredDire) && !snoozed {
+            self.quiet.crossing_ends_next_threshold();
+        }
         if self.is_quiet() {
             if !snoozed {
                 self.record_missed(id, ev);
+            } else if dire_breaks {
+                self.quiet.record_dire_break(id);
             }
             return;
         }
@@ -455,14 +459,13 @@ impl Controller {
             }
             self.vols.wake(id, now);
         }
-        let crossing = matches!(ev, AlertEvent::Crossing | AlertEvent::EnteredDire);
-        match self.quiet.all {
-            Some(AllWindow::NextThreshold) if crossing => self.quiet.all = None,
-            Some(_) if !dire_breaks => {
+        if self.quiet.all.is_some() {
+            if !dire_breaks {
                 self.record_missed(id, ev);
                 return;
             }
-            _ => {}
+            // The user let dire break their snooze: snooze-all ends too.
+            self.quiet.all = None;
         }
         let reason = match ev {
             AlertEvent::Crossing | AlertEvent::EnteredDire => ShowReason::Crossing,
@@ -511,7 +514,8 @@ impl Controller {
     /// opens (muting every other alert too), and the card goes away.
     fn snooze_all(&mut self, choice: SnoozeChoice, now: u64) {
         self.vols.snooze_all(choice, now);
-        self.quiet.start_all(choice, now);
+        let any_at_risk = self.vols.iter().any(|v| v.alert.is_at_risk());
+        self.quiet.start_all(choice, any_at_risk, now);
         self.hide_after_snooze(now);
     }
 
@@ -652,23 +656,33 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    /// Re-pins (header pin, then dire), then emits whatever the adapter
-    /// must re-apply.
+    /// Brings the card's visibility in line with the new state, then
+    /// reports what changed.
     fn finish(&mut self, now: u64, fx: &mut Vec<Effect>) {
+        self.apply_visibility_rules(now, fx);
+        self.report_changes(now, fx);
+    }
+
+    /// The standing visibility rules, re-applied after every input: the
+    /// header pin and the dire pin (neither while presenting; the dire pin
+    /// not during snooze-all either), quiet while presenting fading the
+    /// card (and ending a drag or popup with it), and the end of a tray
+    /// showing's forced expansion.
+    fn apply_visibility_rules(&mut self, now: u64, fx: &mut Vec<Effect>) {
         if !self.vis.is_visible() {
             // The forced-expanded showing is over; the next one forces again.
             self.force_expanded = false;
         }
         // Quiet while presenting: no pins, and the card fades out unless
         // the user asked for it (tray click / relaunch) this showing.
-        let quiet = self.is_quiet();
+        let (quiet, silenced) = (self.is_quiet(), self.silenced());
         if !quiet || !self.vis.is_visible() {
             self.quiet.shown_on_request = false;
         }
         let t = &self.cfg.timings;
         self.vis.set_user_pinned(self.cfg.pinned && !quiet, now, t);
         let pinned = self.vols.any_awake_dire(now);
-        self.vis.set_pinned(pinned && !quiet, now, t);
+        self.vis.set_pinned(pinned && !silenced, now, t);
         let showing = self.vis.is_visible() && self.vis.phase() != Phase::FadingOut;
         if quiet && !self.quiet.shown_on_request && showing {
             // Nothing may outlive the card: a press / drag or a popup.
@@ -691,7 +705,12 @@ impl Controller {
         {
             self.force_expanded = false;
         }
+    }
 
+    /// Emits only what changed since the last report: relayout, redraw,
+    /// click-through, tray and animation rate; drops saves while the
+    /// config is not writable.
+    fn report_changes(&mut self, now: u64, fx: &mut Vec<Effect>) {
         let view = self.view(now);
         let relayout = view.mode != self.last_view.mode
             || view.rows.len() != self.last_view.rows.len()

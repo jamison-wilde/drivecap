@@ -151,19 +151,6 @@ impl Volumes {
         }
     }
 
-    /// Wakes every snoozed dire volume (`direBreaksSnooze` once the card
-    /// may speak again); true if any was woken.
-    pub fn wake_snoozed_dire(&mut self, now: u64) -> bool {
-        let mut any = false;
-        for v in self.map.values_mut() {
-            if v.alert.zone == Zone::Dire && v.alert.is_snoozed(now) {
-                v.alert.wake(now);
-                any = true;
-            }
-        }
-        any
-    }
-
     /// Whether the volume `id` is snoozed at `now`.
     pub fn is_snoozed(&self, id: &VolumeId, now: u64) -> bool {
         self.map.get(id).is_some_and(|v| v.alert.is_snoozed(now))
@@ -203,29 +190,6 @@ impl Volumes {
                 v.alert.snooze(choice, now);
             }
         }
-    }
-
-    /// Header Zz: wakes every at-risk volume if all are snoozed, else
-    /// snoozes the awake ones.
-    pub fn toggle_snooze_all(&mut self, choice: SnoozeChoice, now: u64) {
-        if self.all_at_risk_snoozed(now) {
-            for v in self.map.values_mut().filter(|v| v.alert.is_at_risk()) {
-                v.alert.wake(now);
-            }
-        } else {
-            self.snooze_all(choice, now);
-        }
-    }
-
-    /// Snooze-all is in effect: some volume is at risk and every at-risk
-    /// volume is snoozed (the header Zz reads active).
-    pub fn all_at_risk_snoozed(&self, now: u64) -> bool {
-        let mut at_risk = self
-            .map
-            .values()
-            .filter(|v| v.alert.is_at_risk())
-            .peekable();
-        at_risk.peek().is_some() && at_risk.all(|v| v.alert.is_snoozed(now))
     }
 
     /// A non-snoozed volume is dire (the card is pinned).
@@ -309,15 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn toggle_snooze_all_snoozes_then_wakes_only_at_risk() {
+    fn snooze_all_snoozes_only_at_risk_and_wake_all_wakes_them() {
         let cfg = Config::default();
         let mut v = scanned(&[("a", "C:"), ("b", "D:")]);
         v.observe(&vid("a"), Sample::Free(11 * GIB), &cfg, T0);
         v.observe(&vid("b"), Sample::Free(50 * GIB), &cfg, T0);
-        v.toggle_snooze_all(SnoozeChoice::OneHour, T0);
+        v.snooze_all(SnoozeChoice::OneHour, T0);
         assert!(v.get(&vid("a")).unwrap().alert.is_snoozed(T0));
         assert!(!v.get(&vid("b")).unwrap().alert.is_snoozed(T0));
-        v.toggle_snooze_all(SnoozeChoice::OneHour, T0 + 1);
+        v.wake_all(T0 + 1);
         assert!(!v.get(&vid("a")).unwrap().alert.is_snoozed(T0 + 1));
     }
 

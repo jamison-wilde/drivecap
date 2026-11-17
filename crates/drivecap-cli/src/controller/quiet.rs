@@ -4,7 +4,8 @@
 //!   `quietWhenPresenting` is on.
 //! - **Snooze-all:** the window Zz (or Snooze ▸ all) opens — until its
 //!   time runs out, or for "until next threshold" until any volume's next
-//!   crossing — or until the user wakes all.
+//!   crossing (capped at [`NEXT_THRESHOLD_CAP_MS`] when nothing was at risk
+//!   to cross) — or until the user wakes all.
 //!
 //! Alerts suppressed by either are recorded; when the card stops being
 //! silenced, [`Quiet::catch_up`] owes at most one show, for alerts that
@@ -15,13 +16,17 @@ use crate::config::{SnoozeChoice, VolumeId};
 use crate::polling::Volumes;
 use crate::visibility::ShowReason;
 
+/// A "next threshold" snooze-all opened with nothing at risk ends after
+/// this long if no crossing ends it first (it would otherwise never end).
+pub(super) const NEXT_THRESHOLD_CAP_MS: u64 = 60 * 60_000;
+
 /// The snooze-all window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AllWindow {
     /// Timed: ends at this unix ms.
     Until(u64),
-    /// Ends at any volume's next crossing or dire entry.
-    NextThreshold,
+    /// Ends at any volume's next crossing or dire entry, or at `cap`.
+    NextThreshold { cap: Option<u64> },
 }
 
 /// One suppressed alert, as it is replayed.
@@ -30,6 +35,9 @@ enum Missed {
     Held(Held),
     Reminder,
     Unreachable,
+    /// A snoozed volume entered dire while quiet, with `direBreaksSnooze`
+    /// on: its snooze breaks once the card may speak.
+    DireBreak,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,19 +63,33 @@ impl Quiet {
         self.presenting_quiet(enabled) || self.all.is_some()
     }
 
-    /// Opens the snooze-all window for `choice` at `now`.
-    pub(super) fn start_all(&mut self, choice: SnoozeChoice, now: u64) {
+    /// Opens the snooze-all window for `choice` at `now`. `any_at_risk`
+    /// says whether a crossing can end a "next threshold" window soon.
+    pub(super) fn start_all(&mut self, choice: SnoozeChoice, any_at_risk: bool, now: u64) {
         self.all = Some(match choice.duration_ms() {
             Some(d) => AllWindow::Until(now.saturating_add(d)),
-            None => AllWindow::NextThreshold,
+            None => AllWindow::NextThreshold {
+                cap: (!any_at_risk).then(|| now.saturating_add(NEXT_THRESHOLD_CAP_MS)),
+            },
         });
     }
 
-    /// Closes a timed snooze-all window whose time ran out.
+    /// Closes a snooze-all window whose time (or cap) ran out.
     pub(super) fn expire_all(&mut self, now: u64) {
-        if let Some(AllWindow::Until(t)) = self.all
-            && now >= t
-        {
+        let end = match self.all {
+            Some(AllWindow::Until(t)) => Some(t),
+            Some(AllWindow::NextThreshold { cap }) => cap,
+            None => None,
+        };
+        if end.is_some_and(|t| now >= t) {
+            self.all = None;
+        }
+    }
+
+    /// A crossing or dire entry from an awake volume ends a "next
+    /// threshold" window — whether or not the card may show it now.
+    pub(super) fn crossing_ends_next_threshold(&mut self) {
+        if matches!(self.all, Some(AllWindow::NextThreshold { .. })) {
             self.all = None;
         }
     }
@@ -83,35 +105,43 @@ impl Quiet {
                 None => return,
             },
         };
+        self.push(id, missed);
+    }
+
+    /// Records that snoozed volume `id` entered dire while quiet
+    /// (`direBreaksSnooze` on): only such a volume is woken by the catch-up,
+    /// never one the user snoozed while it was already dire.
+    pub(super) fn record_dire_break(&mut self, id: &VolumeId) {
+        self.push(id, Missed::DireBreak);
+    }
+
+    fn push(&mut self, id: &VolumeId, missed: Missed) {
         let entry = (id.clone(), missed);
         if !self.missed.contains(&entry) {
             self.missed.push(entry);
         }
     }
 
-    /// The single show owed once the card is no longer silenced. With
-    /// `dire_breaks` on, a dire volume under a manual snooze is woken and
-    /// counts. Otherwise snoozed volumes are skipped; a crossing or dire
+    /// The single show owed once the card is no longer silenced. A
+    /// recorded dire break wakes its volume if it is still dire and
+    /// snoozed. Otherwise snoozed volumes are skipped; a crossing or dire
     /// entry counts while it [still applies](VolumeAlert::still_applies)
     /// (shown as a crossing), a reminder while the volume is still in
     /// warning, an unreachable drop while it is still unreachable.
     /// Clears the record either way.
-    pub(super) fn catch_up(
-        &mut self,
-        vols: &mut Volumes,
-        dire_breaks: bool,
-        now: u64,
-    ) -> Option<ShowReason> {
+    pub(super) fn catch_up(&mut self, vols: &mut Volumes, now: u64) -> Option<ShowReason> {
         let mut reason = None;
-        if dire_breaks && vols.wake_snoozed_dire(now) {
-            reason = Some(ShowReason::Crossing);
-        }
         for (id, missed) in std::mem::take(&mut self.missed) {
-            let Some(v) = vols.get(&id).filter(|v| !v.alert.is_snoozed(now)) else {
+            let Some(v) = vols.get(&id) else {
                 continue;
             };
-            let a = &v.alert;
+            let (a, snoozed) = (&v.alert, v.alert.is_snoozed(now));
             let owed = match missed {
+                Missed::DireBreak if snoozed && a.zone == Zone::Dire => {
+                    vols.wake(&id, now);
+                    ShowReason::Crossing
+                }
+                _ if snoozed => continue,
                 Missed::Held(h) if a.still_applies(h) => ShowReason::Crossing,
                 Missed::Reminder if a.zone == Zone::Warning => ShowReason::Reminder,
                 Missed::Unreachable if a.zone == Zone::Unreachable => ShowReason::Unreachable,

@@ -109,3 +109,58 @@ fn zz_with_nothing_at_risk_still_snoozes() {
     sample(&mut c, 14.0, T0 + 1_000);
     assert!(!c.visibility().is_visible());
 }
+
+#[test]
+fn snooze_all_keeps_a_new_dire_drive_quiet() {
+    let mut c = snoozed_all(Config::default());
+    sample_d(&mut c, 1.0, LATER);
+    tick_through(&mut c, LATER, LATER + 1_000);
+    assert!(!c.visibility().is_visible(), "no dire pin in the window");
+    assert_eq!(c.tray_state(LATER + 1_000).dot, Dot::DireAccent);
+}
+
+#[test]
+fn dire_break_during_the_window_pins_the_card() {
+    let cfg = Config {
+        dire_breaks_snooze: true,
+        ..Config::default()
+    };
+    let mut c = snoozed_all(cfg);
+    sample_d(&mut c, 1.0, LATER);
+    tick_through(&mut c, LATER, LATER + 1_000);
+    assert!(c.visibility().is_visible());
+    assert!(!c.visibility().click_through(), "dire pin");
+}
+
+#[test]
+fn next_threshold_window_closed_by_a_crossing_while_presenting_catches_up_after() {
+    let cfg = Config {
+        snooze: SnoozeChoice::NextLevel,
+        ..Config::default()
+    };
+    let mut c = snoozed_all(cfg);
+    c.handle(Input::Presenting(true), LATER);
+    sample_d(&mut c, 19.0, LATER);
+    assert!(!c.visibility().is_visible());
+    c.handle(Input::Presenting(false), LATER + 1_000);
+    assert!(
+        c.visibility().is_visible(),
+        "caught up once presenting ends"
+    );
+    assert!(!c.view(LATER + 1_000).snooze_all_active);
+}
+
+#[test]
+fn next_threshold_window_with_nothing_at_risk_is_capped_at_an_hour() {
+    let cfg = Config {
+        snooze: SnoozeChoice::NextLevel,
+        ..Config::default()
+    };
+    let mut c = ctl_with(cfg, true);
+    sample(&mut c, 50.0, T0);
+    cmd(&mut c, Command::SnoozeAll, T0);
+    c.handle(Input::Tick, T0 + 3_599_999);
+    assert!(c.view(T0 + 3_599_999).snooze_all_active);
+    c.handle(Input::Tick, T0 + 3_600_000);
+    assert!(!c.view(T0 + 3_600_000).snooze_all_active);
+}

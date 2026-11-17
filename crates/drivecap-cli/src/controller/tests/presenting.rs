@@ -257,3 +257,25 @@ fn quiet_ends_a_drag() {
     assert!(fx.contains(&Effect::CancelDrag));
     assert_eq!(c.visibility().phase(), Phase::FadingOut);
 }
+
+#[test]
+fn a_drive_already_dire_when_snoozed_is_not_woken_after_presenting() {
+    let cfg = Config {
+        dire_breaks_snooze: true,
+        ..Config::default()
+    };
+    let mut c = ctl_with(cfg, true);
+    sample(&mut c, 1.0, T0);
+    let target = SnoozeTarget::Volume(c_id());
+    cmd(
+        &mut c,
+        Command::SnoozeWith(target, SnoozeChoice::OneHour),
+        T0,
+    );
+    tick_through(&mut c, T0, LATER);
+    presenting(&mut c, true, LATER);
+    presenting(&mut c, false, LATER + 1_000);
+    tick_through(&mut c, LATER + 1_000, LATER + 2_000);
+    assert!(!c.visibility().is_visible(), "the deliberate snooze holds");
+    assert!(c.view(LATER + 2_000).rows[0].snooze_active);
+}
