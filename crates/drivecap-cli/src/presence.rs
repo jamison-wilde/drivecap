@@ -1,52 +1,148 @@
 //! Whether the user is presenting, for "quiet while presenting": a seam
-//! (ADR-0002) over `SHQueryUserNotificationState`, polled by the card
-//! window on its 1 s tick and fed to the controller as
-//! `Input::Presenting`.
+//! (ADR-0002) over `SHQueryUserNotificationState` plus a foreground
+//! full-screen check, polled by the card window (1 s tick, startup, and
+//! before acting on a poll or probe result) and fed to the controller as
+//! `Input::Presenting`. Every change of the bit is logged with the raw
+//! state, so a false "presenting" shows up in `drivecap.log`.
 //!
 //! Windows 11 "Do not disturb" (including its automatic turn-on while
 //! duplicating a display) has no documented query API, so it is not
 //! detected; full-screen apps and presentation mode are.
 
-use windows::Win32::UI::Shell::{
-    QUERY_USER_NOTIFICATION_STATE, QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::UI::Shell::{
+    QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 
-/// Source of the presenting bit.
+/// The OS queries behind the presenting bit.
 pub trait PresenceSource {
-    fn presenting(&self) -> bool;
+    /// Raw `QUERY_USER_NOTIFICATION_STATE`; `None` when the query fails.
+    fn notification_state(&self) -> Option<i32>;
+    /// The foreground window covers its whole monitor.
+    fn foreground_fills_monitor(&self) -> bool;
 }
 
 /// Production [`PresenceSource`].
 pub struct Win32Presence;
 
 impl PresenceSource for Win32Presence {
-    fn presenting(&self) -> bool {
+    fn notification_state(&self) -> Option<i32> {
         // SAFETY: no arguments; returns the state by value.
         match unsafe { SHQueryUserNotificationState() } {
-            Ok(state) => is_presenting(state),
+            Ok(state) => Some(state.0),
             Err(e) => {
                 log::debug!("presence: SHQueryUserNotificationState failed: {e}");
-                false
+                None
             }
         }
     }
+
+    fn foreground_fills_monitor(&self) -> bool {
+        // SAFETY: no pointers; a null result is handled below.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut win = RECT::default();
+        // SAFETY: `fg` is a window handle; `win` is a valid out pointer.
+        if unsafe { GetWindowRect(fg, &mut win) }.is_err() {
+            return false;
+        }
+        // SAFETY: any window handle; NEAREST always returns a monitor.
+        let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `mi.cbSize` is set; `mi` outlives the call.
+        if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            return false;
+        }
+        covers(&win, &mi.rcMonitor)
+    }
 }
 
-/// Notification states that mean "the user is presenting": a full-screen
-/// app, a full-screen Direct3D app, presentation mode, or a full-screen
-/// Store app.
-pub fn is_presenting(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
-    matches!(
+/// `win` covers all of `mon`.
+fn covers(win: &RECT, mon: &RECT) -> bool {
+    win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
+}
+
+/// One poll: the bit and the raw state it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresenceSample {
+    pub presenting: bool,
+    /// Raw notification state; `None` when not queried or the query failed.
+    pub state: Option<i32>,
+}
+
+/// Presenting: a full-screen app (`QUNS_BUSY`), a full-screen Direct3D
+/// app, presentation mode, or a Store app (`QUNS_APP`) — the last only when
+/// the foreground window really fills its monitor, since Windows also
+/// reports it for windowed packaged apps.
+pub fn is_presenting(state: i32, src: &dyn PresenceSource) -> bool {
+    match state {
+        s if s == QUNS_BUSY.0 || s == QUNS_RUNNING_D3D_FULL_SCREEN.0 => true,
+        s if s == QUNS_PRESENTATION_MODE.0 => true,
+        s if s == QUNS_APP.0 => src.foreground_fills_monitor(),
+        _ => false,
+    }
+}
+
+/// One poll: queries `src` only while `quietWhenPresenting` is on, so an
+/// off option costs nothing.
+pub fn poll(src: &dyn PresenceSource, enabled: bool) -> PresenceSample {
+    let state = enabled.then(|| src.notification_state()).flatten();
+    PresenceSample {
+        presenting: state.is_some_and(|s| is_presenting(s, src)),
         state,
-        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_APP
-    )
+    }
 }
 
-/// The bit for one poll: queries `src` only while `quietWhenPresenting`
-/// is on, so an off option costs nothing.
-pub fn poll(src: &dyn PresenceSource, enabled: bool) -> bool {
-    enabled && src.presenting()
+/// Name of a raw notification state, for the log.
+fn state_name(state: i32) -> &'static str {
+    match state {
+        s if s == QUNS_NOT_PRESENT.0 => "QUNS_NOT_PRESENT",
+        s if s == QUNS_BUSY.0 => "QUNS_BUSY",
+        s if s == QUNS_RUNNING_D3D_FULL_SCREEN.0 => "QUNS_RUNNING_D3D_FULL_SCREEN",
+        s if s == QUNS_PRESENTATION_MODE.0 => "QUNS_PRESENTATION_MODE",
+        s if s == QUNS_ACCEPTS_NOTIFICATIONS.0 => "QUNS_ACCEPTS_NOTIFICATIONS",
+        s if s == QUNS_QUIET_TIME.0 => "QUNS_QUIET_TIME",
+        s if s == QUNS_APP.0 => "QUNS_APP",
+        _ => "unknown",
+    }
+}
+
+/// Remembers the last bit so each change is logged once.
+#[derive(Debug, Default)]
+pub struct PresenceLog {
+    last: Option<bool>,
+}
+
+impl PresenceLog {
+    /// The info line for `s` when the bit changed (or on the first poll
+    /// that says presenting), else `None`.
+    pub fn note(&mut self, s: &PresenceSample) -> Option<String> {
+        let first_quiet = self.last.is_none() && s.presenting;
+        let changed = self.last.is_some_and(|l| l != s.presenting);
+        self.last = Some(s.presenting);
+        if !(first_quiet || changed) {
+            return None;
+        }
+        let state = s.state.map_or_else(
+            || "not queried".to_owned(),
+            |v| format!("state {v} {}", state_name(v)),
+        );
+        Some(if s.presenting {
+            format!("presence: quiet while presenting ({state})")
+        } else {
+            format!("presence: not presenting ({state})")
+        })
+    }
 }
 
 #[cfg(test)]
@@ -54,17 +150,21 @@ pub mod test_mocks {
     use super::PresenceSource;
     use std::cell::Cell;
 
-    /// Fixed answer; counts queries.
+    /// Fixed answers; counts notification-state queries.
     #[derive(Default)]
     pub struct MockPresence {
-        pub presenting: bool,
+        pub state: Option<i32>,
+        pub fills_monitor: bool,
         pub queries: Cell<usize>,
     }
 
     impl PresenceSource for MockPresence {
-        fn presenting(&self) -> bool {
+        fn notification_state(&self) -> Option<i32> {
             self.queries.set(self.queries.get() + 1);
-            self.presenting
+            self.state
+        }
+        fn foreground_fills_monitor(&self) -> bool {
+            self.fills_monitor
         }
     }
 }
@@ -73,9 +173,14 @@ pub mod test_mocks {
 mod tests {
     use super::test_mocks::MockPresence;
     use super::*;
-    use windows::Win32::UI::Shell::{
-        QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
-    };
+
+    fn src(state: i32, fills_monitor: bool) -> MockPresence {
+        MockPresence {
+            state: Some(state),
+            fills_monitor,
+            ..MockPresence::default()
+        }
+    }
 
     #[test]
     fn full_screen_and_presentation_states_count_as_presenting() {
@@ -83,10 +188,15 @@ mod tests {
             QUNS_BUSY,
             QUNS_RUNNING_D3D_FULL_SCREEN,
             QUNS_PRESENTATION_MODE,
-            QUNS_APP,
         ] {
-            assert!(is_presenting(s), "{s:?}");
+            assert!(poll(&src(s.0, false), true).presenting, "{s:?}");
         }
+    }
+
+    #[test]
+    fn store_app_counts_only_when_it_fills_its_monitor() {
+        assert!(poll(&src(QUNS_APP.0, true), true).presenting);
+        assert!(!poll(&src(QUNS_APP.0, false), true).presenting);
     }
 
     #[test]
@@ -96,37 +206,73 @@ mod tests {
             QUNS_NOT_PRESENT,
             QUNS_QUIET_TIME,
         ] {
-            assert!(!is_presenting(s), "{s:?}");
+            assert!(!poll(&src(s.0, true), true).presenting, "{s:?}");
         }
     }
 
     #[test]
-    fn poll_reports_the_source_when_enabled() {
-        let src = MockPresence {
-            presenting: true,
-            ..MockPresence::default()
+    fn a_failed_query_is_not_presenting() {
+        assert!(!poll(&MockPresence::default(), true).presenting);
+    }
+
+    #[test]
+    fn poll_skips_the_query_when_the_option_is_off() {
+        let s = src(QUNS_BUSY.0, true);
+        assert_eq!(
+            poll(&s, false),
+            PresenceSample {
+                presenting: false,
+                state: None
+            }
+        );
+        assert_eq!(s.queries.get(), 0);
+    }
+
+    #[test]
+    fn covers_needs_the_whole_monitor() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
         };
-        assert!(poll(&src, true));
+        assert!(covers(&mon, &mon));
+        let windowed = RECT { right: 1900, ..mon };
+        assert!(!covers(&windowed, &mon));
+    }
+
+    #[test]
+    fn each_change_is_logged_once_with_the_raw_state() {
+        let mut log = PresenceLog::default();
+        let quiet = PresenceSample {
+            presenting: true,
+            state: Some(QUNS_APP.0),
+        };
+        let calm = PresenceSample {
+            presenting: false,
+            state: Some(QUNS_ACCEPTS_NOTIFICATIONS.0),
+        };
+        assert_eq!(log.note(&calm), None, "the first calm poll is not news");
+        assert_eq!(
+            log.note(&quiet).as_deref(),
+            Some("presence: quiet while presenting (state 7 QUNS_APP)")
+        );
+        assert_eq!(log.note(&quiet), None);
+        assert_eq!(
+            log.note(&calm).as_deref(),
+            Some("presence: not presenting (state 5 QUNS_ACCEPTS_NOTIFICATIONS)")
+        );
     }
 
     #[test]
     #[ignore = "queries the real session; run with --include-ignored"]
     fn win32_presence_answers() {
-        // SAFETY: as in `Win32Presence::presenting`.
-        let state = unsafe { SHQueryUserNotificationState() }.expect("query");
+        let s = poll(&Win32Presence, true);
         eprintln!(
-            "notification state {state:?}: presenting={}",
-            is_presenting(state)
+            "state {:?}, foreground fills monitor {}: presenting={}",
+            s.state,
+            Win32Presence.foreground_fills_monitor(),
+            s.presenting
         );
-    }
-
-    #[test]
-    fn poll_skips_the_query_when_the_option_is_off() {
-        let src = MockPresence {
-            presenting: true,
-            ..MockPresence::default()
-        };
-        assert!(!poll(&src, false));
-        assert_eq!(src.queries.get(), 0);
     }
 }

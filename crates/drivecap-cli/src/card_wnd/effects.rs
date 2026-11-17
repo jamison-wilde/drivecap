@@ -39,6 +39,8 @@ pub fn apply_effects(hwnd: HWND, st: &mut AppState, effects: Vec<Effect>) {
             Effect::PollLocal { id, root } => {
                 let (free, took) = volumes::query_free_timed(&root);
                 log::info!("{}", poll_line(&root, took.as_micros(), free, false));
+                // Fresh presence before a sample can raise an alert.
+                queue.extend(refresh_presence(st));
                 queue.extend(feed(st, Input::Sample { id, free }));
             }
             Effect::PollNetwork { id, root } => {
@@ -102,16 +104,26 @@ pub(super) fn start(hwnd: HWND, st: &mut AppState) {
     if unsafe { SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None) } == 0 {
         log::error!("card: SetTimer(tick) failed; nothing will poll");
     }
-    let mut fx = rescan(st);
+    let mut fx = refresh_presence(st);
+    fx.extend(rescan(st));
     fx.extend(feed(st, Input::Tick));
     apply_effects(hwnd, st, fx);
+}
+
+/// Polls presence, logs a change of the bit, and feeds it.
+fn refresh_presence(st: &mut AppState) -> Vec<Effect> {
+    let enabled = st.ctl.config().quiet_when_presenting;
+    let sample = presence::poll(st.presence.as_ref(), enabled);
+    if let Some(line) = st.presence_log.note(&sample) {
+        log::info!("{line}");
+    }
+    feed(st, Input::Presenting(sample.presenting))
 }
 
 /// The 1 s timer: the presence poll, controller tick, any probe results a
 /// dropped `WM_APP_PROBE_DONE` left behind, and the config mtime check.
 pub(super) fn on_tick(hwnd: HWND, st: &mut AppState) {
-    let on = presence::poll(st.presence.as_ref(), st.ctl.config().quiet_when_presenting);
-    let mut fx = feed(st, Input::Presenting(on));
+    let mut fx = refresh_presence(st);
     fx.extend(feed(st, Input::Tick));
     fx.extend(probe_samples(st));
     fx.extend(check_config_reload(st));
@@ -120,7 +132,8 @@ pub(super) fn on_tick(hwnd: HWND, st: &mut AppState) {
 
 /// `WM_APP_PROBE_DONE`: every finished network probe → `Sample`.
 pub(super) fn drain_probe(hwnd: HWND, st: &mut AppState) {
-    let fx = probe_samples(st);
+    let mut fx = refresh_presence(st);
+    fx.extend(probe_samples(st));
     apply_effects(hwnd, st, fx);
 }
 

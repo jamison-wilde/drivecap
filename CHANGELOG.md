@@ -18,7 +18,7 @@ All notable changes to Drivecap are documented here. Format based on [Keep a Cha
 - `~/.drivecap/config.json` with defaults written on first run and live reload on edit; malformed files are never overwritten.
 - Header pin button: keeps the card on screen (still see-through and click-through at rest) until unpinned; remembered as `pinned` in `config.json`.
 - Volumes mounted in a folder (no drive letter, e.g. `C:\dev`) are listed in Volumes ▸ under their path and watched by default like any internal drive.
-- Quiet while presenting (`quietWhenPresenting`, on by default): while a full-screen app, full-screen Direct3D app, presentation mode or full-screen Store app runs, the card never fades in and a visible (even pinned) card fades out; tray click still shows it, and one catch-up show follows for anything that still applies.
+- Quiet while presenting (`quietWhenPresenting`, on by default): while a full-screen app, full-screen Direct3D app, presentation mode or full-screen Store app runs (each change is logged with the raw notification state), the card never fades in and a visible (even pinned) card fades out; tray click still shows it, and one catch-up show follows for anything that still applies.
 - `direBreaksSnooze` option (off by default): a drive entering dire wakes its manual snooze, except while presenting.
 - Header countdown to the next free-space check (`42s`, `3m`), shown while the card is visible; click it to check every watched drive at once.
 - `drivecap status` command, single-instance guard (relaunching shows the card), per-user MSI with login autostart.
