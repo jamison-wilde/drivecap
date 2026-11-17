@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use drivecap_snap::mft::{apply_fixups, parse_record};
 use drivecap_snap::snapshot::{Reason, SNAPSHOT_VERSION, Snapshot};
-use drivecap_snap::store::SnapStore;
+use drivecap_snap::store::{BUILD_FLOOR_UNIX, SnapStore};
 use drivecap_snap::tree::{BuildOpts, TreeBuilder};
 use serde::Deserialize;
 
@@ -263,9 +263,14 @@ fn reason_rank(r: Reason) -> u8 {
     }
 }
 
-/// The volume's newest snapshot or last attempt is under `min_secs` old
-/// (a future date counts as recent: a clock problem must not unlock a
-/// burst).
+/// The volume's newest snapshot or last attempt is under `min_secs` old.
+///
+/// A time slightly ahead of `now` (up to `min_secs`) counts as recent, so
+/// clock jitter cannot unlock a burst; one further ahead is a clock that
+/// jumped and came back, and is ignored (this run's attempt then replaces
+/// it), or the volume would be skipped until the clock caught up (review
+/// N-1). Before [`BUILD_FLOOR_UNIX`] `now` itself is wrong, so no interval
+/// is judged at all, as retention does.
 fn recently_tried(
     store: &dyn SnapStore,
     attempts: &dyn AttemptLog,
@@ -273,10 +278,14 @@ fn recently_tried(
     now: i64,
     min_secs: i64,
 ) -> bool {
+    if now < BUILD_FLOOR_UNIX {
+        return false;
+    }
     let snapped = store.list(&id.0).last().map(|m| m.taken_unix);
     [snapped, attempts.last(&id.0)]
         .into_iter()
         .flatten()
+        .filter(|&t| t <= now.saturating_add(min_secs))
         .any(|t| now.saturating_sub(t) < min_secs)
 }
 

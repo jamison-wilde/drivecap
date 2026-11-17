@@ -374,6 +374,13 @@ const MAX_ATTEMPT_ENTRIES: usize = 64;
 const ATTEMPTS_FILE: &str = "attempts.json";
 
 impl AttemptFile {
+    /// Lenient on purpose, unlike `owner.json` (whose failed trust check
+    /// refuses the run): an `attempts.json` that is missing, unparsable or
+    /// fails its store-file check is treated as empty and replaced by the
+    /// next `record` (written by handle into the verified root). Only an
+    /// admin can plant a file there, and the worst outcome is one run
+    /// without the attempt-based limit; the snapshot-based one still holds
+    /// (review N-3).
     fn load(&self) -> std::collections::BTreeMap<String, i64> {
         match read_store_file(&self.dir.join(ATTEMPTS_FILE), MAX_ATTEMPTS_BYTES) {
             Ok(Some(raw)) => serde_json::from_slice(&raw).unwrap_or_default(),

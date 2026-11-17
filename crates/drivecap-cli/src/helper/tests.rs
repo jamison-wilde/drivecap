@@ -359,6 +359,53 @@ fn oversized_mft_fails_only_that_volume() {
 }
 
 #[test]
+fn a_far_future_attempt_does_not_block_the_volume() {
+    // The clock once jumped 10 years ahead while a run recorded C:.
+    let h = Harness::new();
+    let ten_years = 10 * 365 * 86_400;
+    h.attempts.record(C, NOW + ten_years);
+    let out = h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    assert!(out.rate_limited.is_empty());
+    assert_eq!(h.snaps(C).len(), 1);
+    assert_eq!(h.attempts.last(C), Some(NOW), "overwritten by this run");
+    // Slightly ahead (within the interval) still counts as recent.
+    h.attempts.record(DEV, NOW + 30);
+    let out = h.run(&Queue::of(&[(&[DEV], Reason::Request)]));
+    assert_eq!(out.rate_limited, vec![VolumeId(DEV.into())]);
+}
+
+#[test]
+fn a_far_future_snapshot_does_not_block_the_volume() {
+    let h = Harness::new();
+    h.store
+        .save(&Snapshot {
+            version: SNAPSHOT_VERSION,
+            volume_id: C.into(),
+            mount: r"C:\".into(),
+            taken_unix: NOW + 10 * 365 * 86_400,
+            reason: Reason::Daily,
+            volume_total: 1,
+            volume_free: 0,
+            tree: Default::default(),
+        })
+        .unwrap();
+    let out = h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    assert!(out.rate_limited.is_empty());
+}
+
+#[test]
+fn a_clock_before_the_build_floor_skips_the_rate_limit() {
+    // 2009: no trustworthy "now", so no interval can be judged.
+    let h = Harness::new();
+    let y2009_ms = 1_250_000_000_000;
+    h.clock.set(y2009_ms);
+    h.attempts.record(C, 1_250_000_000 - 10);
+    let out = h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    assert!(out.rate_limited.is_empty());
+    assert_eq!(out.taken.len(), 1);
+}
+
+#[test]
 fn a_failed_volume_is_rate_limited_like_a_snapshotted_one() {
     let mut h = Harness::new();
     h.fail_open = vec![C];
