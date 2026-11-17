@@ -10,7 +10,7 @@ use crate::tags::{Chip, category_name, chip};
 const DAY: i64 = 86_400;
 /// 1980-01-02: earlier modified times are the DOS/zip zero date that
 /// unpackers write, not real ones, and read as unknown.
-pub const KNOWN_TIME_FLOOR: i64 = 315_532_800;
+pub const KNOWN_TIME_FLOOR: i64 = 315_619_200;
 
 /// How the table is grouped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,8 +143,14 @@ mod tests {
         assert_eq!(age(NOW - 95 * DAY, NOW), "3 mo");
         assert_eq!(age(NOW - 800 * DAY, NOW), "2 yr");
         assert_eq!(age(0, NOW), "\u{2014}", "unknown");
-        assert_eq!(age(315_532_800 - 1, NOW), "\u{2014}", "DOS zero date");
-        assert_eq!(age(315_532_800, NOW), "47 yr", "1980-01-02 is real");
+        assert_eq!(age(315_532_800 - 1, NOW), "\u{2014}", "before 1980");
+        assert_eq!(age(315_532_800, NOW), "\u{2014}", "DOS zero date, UTC");
+        assert_eq!(
+            age(315_532_800 + 18_000, NOW),
+            "\u{2014}",
+            "DOS zero date at local midnight west of UTC"
+        );
+        assert_eq!(age(315_619_200, NOW), "47 yr", "1980-01-02 is real");
     }
 
     fn rows() -> Vec<FileRow> {
