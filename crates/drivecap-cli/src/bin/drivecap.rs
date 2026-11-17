@@ -1,6 +1,6 @@
 //! Binary entry point for drivecap.
 //!
-//! Two subcommands:
+//! Three subcommands:
 //!
 //! - `drivecap run` — production (and the default when no subcommand is
 //!   given). Started by the MSI's `HKCU\…\Run\Drivecap` entry at login
@@ -8,6 +8,9 @@
 //!   launches never flash a console window.
 //! - `drivecap status` — diagnostic. Prints the volumes table to the
 //!   console and exits.
+//! - `drivecap helper` — the elevated snapshot helper, started on demand
+//!   by the `\Drivecap\Snapshot` scheduled task (ADR-0004); never run by
+//!   hand in production.
 //!
 //! The runtime modules live in the `drivecap_cli` library crate; this
 //! binary only orchestrates them.
@@ -27,6 +30,8 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, Free
 use drivecap_cli::alerts::{Zone, zone_for};
 use drivecap_cli::card_wnd;
 use drivecap_cli::config::Config;
+#[cfg(debug_assertions)]
+use drivecap_cli::helper_proof;
 use drivecap_cli::log::{self as drivecap_log, LogLevel};
 use drivecap_cli::model::format_free;
 use drivecap_cli::paths;
@@ -61,6 +66,14 @@ enum Cmd {
     Run,
     /// Print the watched volumes and their free space
     Status,
+    /// Elevated snapshot helper (started by the scheduled task)
+    Helper {
+        /// Debug builds only (ADR-0004 elevation proof): write the token
+        /// identity to %ProgramData%\Drivecap\proof.txt and exit
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        proof: bool,
+    },
 }
 
 fn main() {
@@ -68,6 +81,10 @@ fn main() {
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::Run => run(cli.log_level),
         Cmd::Status => status(),
+        #[cfg(debug_assertions)]
+        Cmd::Helper { proof } => helper(cli.log_level, proof),
+        #[cfg(not(debug_assertions))]
+        Cmd::Helper {} => helper(cli.log_level, false),
     }
 }
 
@@ -95,6 +112,27 @@ fn run(level: LogLevel) {
             std::process::exit(1);
         }
     }
+}
+
+/// Elevated helper entry. Runs as SYSTEM under the scheduled task, so
+/// its log lands in the system temp directory. Snapshotting arrives with
+/// the snapshot crate; for now only the debug-only `--proof` does
+/// anything (release builds never ship it).
+fn helper(level: LogLevel, proof: bool) {
+    drivecap_log::init(level);
+    #[cfg(debug_assertions)]
+    if proof {
+        match helper_proof::write_proof() {
+            Ok(path) => log::info!("helper: wrote {}", path.display()),
+            Err(e) => {
+                log::error!("helper: proof failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let _ = proof;
+    log::warn!("helper: snapshot not implemented yet; exiting");
 }
 
 /// Diagnostic table: watched volumes (`letter  label  free  zone  id`),
@@ -152,5 +190,14 @@ mod tests {
             Cli::try_parse_from(["drivecap", "--log-level", "debug", "status"]).expect("parses");
         assert!(matches!(cli.cmd, Some(Cmd::Status)));
         assert!(matches!(cli.log_level, LogLevel::Debug));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn helper_subcommand_parses_proof_flag() {
+        let cli = Cli::try_parse_from(["drivecap", "helper", "--proof"]).expect("parses");
+        assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: true })));
+        let cli = Cli::try_parse_from(["drivecap", "helper"]).expect("parses");
+        assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: false })));
     }
 }

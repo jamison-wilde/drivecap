@@ -1,6 +1,6 @@
 # ADR-0003: MSI per-user install with `Run` key
 
-**Status:** Accepted (since 2026-11-15)
+**Status:** Superseded by ADR-0004 (2026-11-16; accepted since 2026-11-15)
 **Context tag:** packaging
 
 ## Context
