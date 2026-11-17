@@ -1,0 +1,35 @@
+[package]
+name = "drivecap-snap"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jamison Wilde"]
+description = "Drivecap snapshot core — pure NTFS MFT parsing, tree aggregation and snapshot format"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Lint gate: deny warnings and clippy::all at build time. Pedantic is
+# held at `allow` because `warnings = "deny"` in [lints.rust] captures
+# clippy warnings too, which would promote every pedantic finding to
+# a hard error.
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+bare_urls = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+redundant_explicit_links = "deny"
