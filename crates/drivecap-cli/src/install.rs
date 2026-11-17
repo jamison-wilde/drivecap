@@ -30,6 +30,7 @@ use crate::helper_store::{
     AceInfo, AclPolicy, SID_ADMINS, SID_SYSTEM, SID_TRUSTED_INSTALLER, is_sid_string,
 };
 
+mod keep;
 mod store;
 mod task;
 mod win32;

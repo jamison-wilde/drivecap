@@ -66,9 +66,9 @@ pub fn install(owner_sid: &str) -> DrivecapResult<()> {
 
     let profile = crate::helper::profile_list_path(owner_sid);
     println!("install-task: owner profile {profile:?}");
-    store::recreate(&paths::program_data_dir(), owner_sid, profile.as_deref())?;
+    store::prepare(&paths::program_data_dir(), owner_sid, profile.as_deref())?;
     println!(
-        "install-task: store {} recreated",
+        "install-task: store {} ready",
         paths::program_data_dir().display()
     );
     task::register(&exe, owner_sid)?;

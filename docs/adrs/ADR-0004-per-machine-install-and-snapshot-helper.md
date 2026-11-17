@@ -53,6 +53,8 @@
 
 - The unelevated side chooses only which enumerated volumes get snapshotted, when and how often (rate-limited, ADR-0005).
 - UAC at install; SmartScreen warns on the unsigned MSI; uninstall removes the task and the store.
+- Upgrade and repair keep the snapshot history when the store passes the installer's trust check (ADR-0005).
+- A failed upgrade or repair is rolled back without touching the task or the store (the rollback action runs only for a first install). The restored version keeps the task, which points at the same pinned path; a store left half-rebuilt is refused by the helper ("repair the install") until a repair, which rebuilds it.
 
 ## References
 

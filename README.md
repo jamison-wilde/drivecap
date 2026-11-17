@@ -113,8 +113,8 @@ account that can ask for snapshots and read them. If you install with
 "Run as different user", or type another account's admin password into
 the UAC prompt, that other account becomes the owner.
 
-Uninstall from **Settings → Apps**. It removes the snapshot helper and its
-snapshots; your settings in `~/.drivecap/` are kept. If the window ever
+Upgrading keeps your snapshot history. Uninstall from **Settings → Apps**.
+It removes the snapshot helper and its snapshots; your settings in `~/.drivecap/` are kept. If the window ever
 says the snapshot store is insecure, **repair** the install (Control
 Panel → Programs and Features → Drivecap → Repair, or run the MSI again).
 

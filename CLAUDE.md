@@ -52,7 +52,7 @@ drivecap/
 │       │   ├── snapshot_requests.rs    # Pure request-file format + validation
 │       │   ├── snapshot_sched.rs       # Pure snapshot triggers: daily quiet moment, warning crossings, helper status
 │       │   ├── snapshot_trigger.rs     # Worker thread: write a request file, start the helper task
-│       │   ├── install.rs              # `install-task`/`uninstall-task` pure core: task XML + SDDLs, read-back checks, exe-location policy, owner.json (+ install/task.rs COM registration, install/store.rs no-follow tree delete + store recreate, install/win32.rs orchestration)
+│       │   ├── install.rs              # `install-task`/`uninstall-task` pure core: task XML + SDDLs, read-back checks, exe-location policy, owner.json (+ install/task.rs COM registration, install/keep.rs pure keep-or-recreate decision, install/store.rs no-follow observe / tree delete / store setup, install/win32.rs orchestration)
 │       │   ├── autostart.rs            # Owner's HKCU Run value: written by the app on first run, stale 0.1.0 value replaced
 │       │   └── helper_proof.rs         # `dev-helper` feature only: ADR-0004 elevation proof
 │       └── wix/
@@ -100,7 +100,7 @@ Logging goes through the `log` crate. `FileLogger` in `log.rs` is the sink; verb
 
 ### Packaging and the helper (ADR-0004, ADR-0005; ADR-0003 superseded)
 
-Per-machine MSI (one UAC prompt) installs both exes to `C:\Program Files\Drivecap\` and, through `drivecap.exe install-task` run as SYSTEM, recreates the protected `%ProgramData%\Drivecap\` store and registers the `\Drivecap\Snapshot` task (SYSTEM, highest, no triggers, action exactly `"<exe>" helper`). The unelevated tray app writes a request file to `requests\` and starts the task (`helper_task`); the helper snapshots, prunes and exits. The app writes its own `HKCU\…\Run\Drivecap` value for the owner on first run (`autostart`); the MSI writes no per-user registry.
+Per-machine MSI (one UAC prompt) installs both exes to `C:\Program Files\Drivecap\` and, through `drivecap.exe install-task` run as SYSTEM, keeps a trusted existing `%ProgramData%\Drivecap\` store (no-follow trust check, `install/keep.rs`; snapshot history survives upgrade and repair) or deletes and recreates it and registers the `\Drivecap\Snapshot` task (SYSTEM, highest, no triggers, action exactly `"<exe>" helper`). The unelevated tray app writes a request file to `requests\` and starts the task (`helper_task`); the helper snapshots, prunes and exits. The app writes its own `HKCU\…\Run\Drivecap` value for the owner on first run (`autostart`); the MSI writes no per-user registry.
 
 ## Gotchas
 

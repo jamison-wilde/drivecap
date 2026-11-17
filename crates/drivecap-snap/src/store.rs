@@ -201,6 +201,21 @@ fn is_own_temp_name(name: &str) -> bool {
         .is_some_and(|n| parse_file_name(n).is_some())
 }
 
+/// A name this store writes inside a volume directory: a snapshot
+/// (`<taken_unix>-<reason>.json`) or its save's temp file.
+pub fn is_store_file_name(name: &str) -> bool {
+    parse_file_name(name).is_some() || is_own_temp_name(name)
+}
+
+/// A volume directory's name as [`volume_dir_name`] writes it: 32
+/// lowercase hex digits.
+pub fn is_volume_dir_name(name: &str) -> bool {
+    name.len() == 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A real directory entry, not a symlink or junction (no-follow).
 fn is_real_dir(e: &fs::DirEntry) -> bool {
     e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
@@ -485,6 +500,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn store_names_are_only_what_the_store_writes() {
+        assert!(is_store_file_name("1800000000-daily.json"));
+        assert!(is_store_file_name("1800000000-warning.json.tmp"));
+        for bad in [
+            "x.json",
+            "01800000000-daily.json",
+            "1800000000-daily.json.bak",
+            "helper.log",
+            "",
+        ] {
+            assert!(!is_store_file_name(bad), "{bad}");
+        }
+        assert!(is_volume_dir_name("0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123",
+            "0123456789abcdef0123456789abcdeg",
+            "",
+        ] {
+            assert!(!is_volume_dir_name(bad), "{bad}");
+        }
     }
 
     #[test]

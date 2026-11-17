@@ -23,9 +23,15 @@ Everything the helper finds there is treated as hostile until it is checked on a
   - A squatter's pre-planted file keeps its own owner and explicit ACEs under a reset parent, so the per-file check is required.
   - `helper.log` is appended and truncated in place, `owner.json` only read: neither is ever renamed (a SYSTEM rename is a move primitive).
   - Files the helper writes whole (snapshots, `attempts.json`) go to a fresh temp file that is then renamed by handle, only inside the verified admin-only tree (`Drivecap\`, `snapshots\`), where no other account can plant, swap or link a name; that is the same reason path opens there are safe.
-- **Installer (`drivecap install-task`, `install/store.rs`; it deletes and recreates):**
-  - Before use, delete any pre-existing `%ProgramData%\Drivecap\` tree without following links (no traversal into junctions; links are deleted as links), then recreate it with the SDDLs above. Alternatively, recursively reset the owner and DACL of every child.
-  - Repair and reinstall do the same, which is how a squatted store is fixed.
+- **Installer (`drivecap install-task`; `install/store.rs`, `install/keep.rs`).** Install, repair, reinstall and upgrade all do this:
+  - **Observe** any existing `%ProgramData%\Drivecap\` tree without following links: every entry opened no-follow, read-only and without delete sharing, reparse points recorded and never entered, down to the snapshot files.
+  - **Keep it** (snapshot history survives) only when every entry is what the helper creates:
+    - the root and `snapshots\`: real directories, owner SY or BA, protected DACL; the root grants nobody else anything, `snapshots\` at most read (any owner's, old or new);
+    - `snapshots\<volume>\` (32 hex digits), the snapshot files in it (`<unix>-<reason>.json` or its `.tmp`), `owner.json` and `attempts.json` (or their `.tmp`): owner SY or BA, no write-like right for anyone else, and any other ACE inherited (so resetting `snapshots\` controls it); files are plain files with one link, directories not junctions.
+    - `requests\` and `helper.log` are not judged: they are always deleted (no-follow) and recreated.
+  - Then delete `requests\` and `helper.log`, reset `snapshots\`'s DACL for the current owner (re-propagating to the kept snapshots), recreate `requests\`, rewrite `owner.json`, and verify every directory as the helper does.
+  - **Anything else** (an unknown name, a reparse point, a deeper folder, a user owner, an explicit or write ACE, an unreadable entry, a failed setup of the kept tree) means the tree is not the helper's: delete it without following links (no traversal into junctions; links are deleted as links; a hard link loses only its name) and recreate it with the SDDLs above. The history is lost; the install log says why.
+  - This is how a repair fixes a squatted store.
 - **Requests:**
   - Read and delete by one handle: open with `FILE_FLAG_OPEN_REPARSE_POINT` and no write or delete share.
   - Reject a reparse point, a directory, link count ≠ 1, or > 4 KB.
