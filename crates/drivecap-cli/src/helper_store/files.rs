@@ -279,8 +279,16 @@ impl SnapStore for HelperFsStore {
         write_store_file(&dir, &snapshot_file_name(s.taken_unix, s.reason), &bytes).map_err(as_io)
     }
 
+    /// Retention through [`FsStore::prune_with`], deleting each file through
+    /// a no-follow handle (`FileDispositionInfo`), never by path (ADR-0005).
     fn prune(&self, now_unix: i64) -> PruneOutcome {
-        self.fs.prune(now_unix)
+        self.fs.prune_with(now_unix, &|p| match remove_stale(p) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("helper: prune could not delete {}: {e}", p.display());
+                false
+            }
+        })
     }
 }
 
@@ -403,5 +411,32 @@ mod tests {
         let listed = FsStore::new(dir.path()).list(&s.volume_id);
         assert_eq!(listed.len(), 1);
         assert_eq!(store.load(&listed[0]).unwrap(), s);
+    }
+
+    #[cfg(feature = "dev-helper")]
+    #[test]
+    fn helper_store_prunes_through_handles() {
+        use drivecap_snap::snapshot::{Reason, SNAPSHOT_VERSION};
+        const NOW: i64 = 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = HelperFsStore::unverified(dir.path());
+        for days in [60, 3, 2, 1] {
+            store
+                .save(&Snapshot {
+                    version: SNAPSHOT_VERSION,
+                    volume_id: r"\\?\Volume{4c1b2a3d-1111-2222-3333-444455556666}\".into(),
+                    mount: r"C:\".into(),
+                    taken_unix: NOW - days * 86_400,
+                    reason: Reason::Daily,
+                    volume_total: 10,
+                    volume_free: 5,
+                    tree: Default::default(),
+                })
+                .unwrap();
+        }
+        assert_eq!(store.prune(NOW).deleted, 1);
+        let left =
+            FsStore::new(dir.path()).list(r"\\?\Volume{4c1b2a3d-1111-2222-3333-444455556666}\");
+        assert_eq!(left.len(), 3);
     }
 }

@@ -267,14 +267,50 @@ impl FsStore {
 
     /// Delete this store's own temp files left by an interrupted save
     /// (nothing else, and never through a link).
-    fn sweep_temps(dir: &Path) {
+    fn sweep_temps(dir: &Path, delete: &dyn Fn(&Path) -> bool) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for e in entries.flatten() {
             if is_real_file(&e) && e.file_name().to_str().is_some_and(is_own_temp_name) {
-                let _ = fs::remove_file(e.path());
+                delete(&e.path());
             }
+        }
+    }
+
+    /// [`SnapStore::prune`] with every deletion (stale temps and retention
+    /// victims) done by `delete`, which returns whether the file went. The
+    /// helper passes a no-follow, by-handle delete (ADR-0005).
+    pub fn prune_with(&self, now_unix: i64, delete: &dyn Fn(&Path) -> bool) -> PruneOutcome {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return PruneOutcome::default();
+        };
+        let mut files = Vec::new();
+        for e in entries.flatten() {
+            let ours = e.file_name().to_str().is_some_and(|n| {
+                n.len() == 32 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if !ours || !is_real_dir(&e) {
+                continue;
+            }
+            let dir = e.path();
+            Self::sweep_temps(&dir, delete);
+            // The directory name stands in for the volume id: it only
+            // groups snapshots per volume here.
+            let vol = e.file_name().to_string_lossy().into_owned();
+            files.extend(Self::scan(&dir, &vol));
+        }
+        let metas: Vec<SnapMeta> = files.iter().map(|(_, m)| m.clone()).collect();
+        let r = retention_victims(&metas, now_unix);
+        let deleted = r
+            .victims
+            .iter()
+            .filter_map(|v| files.iter().find(|(_, m)| m == v))
+            .filter(|(p, _)| delete(p))
+            .count();
+        PruneOutcome {
+            deleted,
+            clock: r.clock,
         }
     }
 }
@@ -346,36 +382,7 @@ impl SnapStore for FsStore {
     }
 
     fn prune(&self, now_unix: i64) -> PruneOutcome {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return PruneOutcome::default();
-        };
-        let mut files = Vec::new();
-        for e in entries.flatten() {
-            let ours = e.file_name().to_str().is_some_and(|n| {
-                n.len() == 32 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            });
-            if !ours || !is_real_dir(&e) {
-                continue;
-            }
-            let dir = e.path();
-            Self::sweep_temps(&dir);
-            // The directory name stands in for the volume id: it only
-            // groups snapshots per volume here.
-            let vol = e.file_name().to_string_lossy().into_owned();
-            files.extend(Self::scan(&dir, &vol));
-        }
-        let metas: Vec<SnapMeta> = files.iter().map(|(_, m)| m.clone()).collect();
-        let r = retention_victims(&metas, now_unix);
-        let deleted = r
-            .victims
-            .iter()
-            .filter_map(|v| files.iter().find(|(_, m)| m == v))
-            .filter(|(p, _)| fs::remove_file(p).is_ok())
-            .count();
-        PruneOutcome {
-            deleted,
-            clock: r.clock,
-        }
+        self.prune_with(now_unix, &|p| fs::remove_file(p).is_ok())
     }
 }
 
@@ -653,6 +660,42 @@ mod tests {
         let out = store.prune(CLOCK_2009);
         assert_eq!(out.deleted, 0);
         assert_eq!(out.clock, vec![ClockWarning::BeforeBuildFloor]);
+    }
+
+    #[test]
+    fn prune_with_routes_every_delete_through_the_deleter() {
+        let root = scratch("prune-with");
+        let store = FsStore { root: root.clone() };
+        store
+            .save(&snap(NOW - 60 * DAY, Reason::Daily, 1, &[]))
+            .expect("old");
+        for d in [3, 2, 1] {
+            store
+                .save(&snap(NOW - d * DAY, Reason::Daily, 1, &[]))
+                .expect("save");
+        }
+        let vol_dir = root.join(volume_dir_name(VOL).expect("guid"));
+        let tmp = vol_dir.join(format!("{NOW}-daily.json.tmp"));
+        fs::write(&tmp, b"left by a crash").expect("tmp");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = store.prune_with(NOW, &|p: &Path| {
+            asked
+                .borrow_mut()
+                .push(p.file_name().unwrap().to_string_lossy().into_owned());
+            fs::remove_file(p).is_ok()
+        });
+        assert_eq!(out.deleted, 1);
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec![
+                format!("{}-daily.json", NOW - 60 * DAY),
+                format!("{NOW}-daily.json.tmp")
+            ]
+        );
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
