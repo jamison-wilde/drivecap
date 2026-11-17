@@ -32,6 +32,8 @@ use nodes::{Node, NodeStore};
 
 /// MFT index of the volume's root directory.
 pub const ROOT_REF: u64 = 5;
+/// MFT index of `$BadClus`, whose `$Bad` stream holds the bad clusters.
+pub const BAD_CLUS_REF: u64 = 8;
 /// First MFT index that is not a reserved NTFS metafile slot.
 pub const FIRST_USER_REF: u64 = 24;
 
@@ -201,6 +203,12 @@ pub struct VolumeTree {
     pub unresolved_bytes: u64,
     /// Root subtree + metadata + other users + unresolved.
     pub total_allocated: u64,
+    /// Bytes NTFS has marked bad: the footprint of MFT record 8
+    /// (`$BadClus`, identified by number), already inside
+    /// [`VolumeTree::metadata_bytes`]. A drive-health signal, never a
+    /// cleanup item. 0 in snapshots written before it existed.
+    #[serde(default)]
+    pub bad_cluster_bytes: u64,
 }
 
 /// [`VolumeTree`] as stored, before validation.
@@ -213,6 +221,8 @@ struct TreeRepr {
     other_users_bytes: u64,
     unresolved_bytes: u64,
     total_allocated: u64,
+    #[serde(default)]
+    bad_cluster_bytes: u64,
 }
 
 impl TryFrom<TreeRepr> for VolumeTree {
@@ -237,6 +247,7 @@ impl TryFrom<TreeRepr> for VolumeTree {
             other_users_bytes: r.other_users_bytes,
             unresolved_bytes: r.unresolved_bytes,
             total_allocated: r.total_allocated,
+            bad_cluster_bytes: r.bad_cluster_bytes,
         })
     }
 }
@@ -408,7 +419,9 @@ impl TreeBuilder {
         let dirs = self.dir_entries(&kept, &sums);
         let top_files = self.top_files(&infos, opts.top_files);
         let root_bytes = dirs.first().map_or(0, |d| d.allocated);
+        let bad_cluster_bytes = self.nodes.get(BAD_CLUS_REF).map_or(0, |n| n.footprint);
         VolumeTree {
+            bad_cluster_bytes,
             dirs,
             top_files,
             metadata_bytes: acc.metadata,
@@ -1234,6 +1247,60 @@ mod tests {
             ],
             "bob's 1000-byte file is larger but hidden"
         );
+    }
+
+    #[test]
+    fn bad_cluster_bytes_are_record_8_kept_inside_metadata() {
+        // `$BadClus` with one real bad run (3 clusters), keyed by record
+        // number, whatever the name.
+        let t = build(
+            vec![
+                root(),
+                file(8, ROOT_REF, "renamed-anyway", 3 * 4096),
+                file(9, ROOT_REF, "$Secure", 100),
+            ],
+            &keep_all(),
+        );
+        assert_eq!(t.bad_cluster_bytes, 3 * 4096);
+        assert_eq!(t.metadata_bytes, 3 * 4096 + 100, "still in metadata");
+        let none = build(vec![root()], &keep_all());
+        assert_eq!(none.bad_cluster_bytes, 0);
+    }
+
+    #[test]
+    fn old_snapshot_without_bad_cluster_bytes_loads_as_zero() {
+        let t: VolumeTree = serde_json::from_str(
+            r#"{"dirs":[],"topFiles":[],"metadataBytes":1,"otherUsersBytes":0,"unresolvedBytes":0,"totalAllocated":1}"#,
+        )
+        .unwrap();
+        assert_eq!(t.bad_cluster_bytes, 0);
+        let mut t2 = t.clone();
+        t2.bad_cluster_bytes = 7;
+        let back: VolumeTree = serde_json::from_str(&serde_json::to_string(&t2).unwrap()).unwrap();
+        assert_eq!(back.bad_cluster_bytes, 7);
+    }
+
+    #[test]
+    fn ntfs_metafiles_never_appear_in_dirs_or_top_files() {
+        let mut recs = vec![root()];
+        for r in 0..FIRST_USER_REF {
+            if r != ROOT_REF {
+                recs.push(file(r, ROOT_REF, &format!("$meta{r}"), 1 << 30));
+            }
+        }
+        // `$Extend` (record 11) is a directory; its children are metafiles too.
+        recs.push(dir(11, ROOT_REF, "$Extend"));
+        recs.push(dir(40, 11, "$RmMetadata"));
+        recs.push(file(41, 11, "$UsnJrnl", 1 << 31));
+        recs.push(file(42, 40, "$Txf", 1 << 29));
+        recs.push(dir(30, ROOT_REF, "Users"));
+        recs.push(file(43, 30, "real.bin", 4096));
+        let t = build(recs, &keep_all());
+        let paths = t.paths();
+        assert_eq!(paths, vec![r"C:\".to_string(), r"C:\Users".to_string()]);
+        let top: Vec<&str> = t.top_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(top, vec![r"C:\Users\real.bin"]);
+        assert!(t.metadata_bytes >= (1 << 31) + (1 << 29));
     }
 
     #[test]

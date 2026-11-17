@@ -167,6 +167,7 @@ pub(crate) mod testdata {
                 other_users_bytes: 0,
                 unresolved_bytes: 0,
                 total_allocated: 0,
+                bad_cluster_bytes: 0,
             },
         }
     }

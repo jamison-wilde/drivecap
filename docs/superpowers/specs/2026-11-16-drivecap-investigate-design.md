@@ -78,6 +78,7 @@ Throwaway spikes under `tmp/spike-scan/` and `tmp/spike-ntfs/` (gitignored; numb
   - when a watched volume crosses a warning level (the existing crossing event; at most one snapshot per volume per crossing, debounced like alerts);
   - when the user asks (Refresh in the window).
 - **Content:** per-folder allocated totals plus a top-N largest-files list, for each NTFS volume drivecap watches. Allocated bytes, counted once per file record (hard links once), `$BadClus` and other NTFS metafiles shown as one "NTFS metadata" entry, never summed as data.
+- **Bad clusters:** `$BadClus` (MFT record 8) is excluded from folder totals and largest files; its real bad-cluster bytes are recorded separately (`badClusterBytes`) and, when > 0, the window shows a drive-health note ("N KB marked bad — check the drive with chkdsk"), never a cleanup item. (User's reviewer, 2026-11-17.)
 - **Retention:** a few weeks (my call: 8 weeks of dailies, plus the snapshot taken at each warning for 8 weeks). Must stay small on disk (builder sets a size budget; storing every one of ~470k folders per day is not required — a size floor or depth cap is fine as long as growth attribution stays useful).
 - **Unattributed:** each comparison reports `drive free-space change − sum of folder changes` as "unattributed" so numbers always add up.
 
