@@ -1,6 +1,6 @@
 //! [`apply_effects`]: the only place controller effects become Win32 calls,
-//! plus the inputs that feed it (ticks, probe results, config reloads) and
-//! startup/quit.
+//! plus the inputs that feed it (ticks, probe results, quiet-moment
+//! inputs, snapshot trigger outcomes, config reloads) and startup/quit.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -20,10 +20,13 @@ use super::{
 };
 use crate::config::Config;
 use crate::controller::{AnimRate, Effect, Input};
+use crate::snapshot_trigger::TriggerJob;
 use crate::{paths, presence, volumes};
 
 /// How often the tick checks `config.json`'s mtime.
 const CONFIG_CHECK_MS: u64 = 2_000;
+/// How often the tick feeds quiet-moment inputs (idle, battery saver).
+const ACTIVITY_CHECK_MS: u64 = 30_000;
 
 /// Executes `effects` in order. Effects that feed an input back
 /// (`PollLocal` → `Sample`, `Rescan` → `VolumesScanned`) queue the
@@ -70,6 +73,19 @@ pub fn apply_effects(hwnd: HWND, st: &mut AppState, effects: Vec<Effect>) {
                     st.deferred.push(WinOp::Release);
                 }
             }
+            Effect::RequestSnapshot { volumes, reason } => {
+                let unix_ms = st.clock.now_unix_ms();
+                st.snapshots.request(TriggerJob {
+                    volumes,
+                    reason,
+                    unix_ms,
+                });
+            }
+            // CreateProcessW does not pump messages: safe inline.
+            Effect::OpenInvestigate {
+                volume,
+                from_warning,
+            } => shell::open_investigate(&volume, from_warning),
             Effect::Quit if st.modal.request_quit() => quit(st),
             Effect::Quit => log::info!("quit deferred until the font dialog closes"),
         }
@@ -127,6 +143,39 @@ pub(super) fn on_tick(hwnd: HWND, st: &mut AppState) {
     fx.extend(feed(st, Input::Tick));
     fx.extend(probe_samples(st));
     fx.extend(check_config_reload(st));
+    fx.extend(check_activity(st));
+    apply_effects(hwnd, st, fx);
+}
+
+/// Every [`ACTIVITY_CHECK_MS`]: idle time, battery saver and presenting
+/// (queried even with `quietWhenPresenting` off) for the daily snapshot.
+fn check_activity(st: &mut AppState) -> Vec<Effect> {
+    let now = st.clock.now_unix_ms();
+    if st
+        .last_activity_check
+        .is_some_and(|t| now.saturating_sub(t) < ACTIVITY_CHECK_MS && t <= now)
+    {
+        return Vec::new();
+    }
+    st.last_activity_check = Some(now);
+    let a = presence::activity();
+    let presenting = presence::poll(st.presence.as_ref(), true).presenting;
+    feed(
+        st,
+        Input::Activity {
+            idle_ms: a.idle_ms,
+            battery_saver: a.battery_saver,
+            presenting,
+        },
+    )
+}
+
+/// `WM_APP_SNAPSHOT_DONE`: every trigger outcome → `HelperResult`.
+pub(super) fn drain_snapshots(hwnd: HWND, st: &mut AppState) {
+    let mut fx = Vec::new();
+    for outcome in st.snapshots.drain() {
+        fx.extend(feed(st, Input::HelperResult(outcome)));
+    }
     apply_effects(hwnd, st, fx);
 }
 

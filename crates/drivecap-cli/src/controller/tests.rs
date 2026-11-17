@@ -8,6 +8,7 @@ use crate::volumes::{Bus, DRIVE_FIXED};
 
 mod countdown;
 mod presenting;
+mod snapshots;
 mod snooze;
 mod snooze_all;
 

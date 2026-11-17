@@ -1,11 +1,14 @@
 //! Shell integration for the card: the tray icon (created after the
 //! window, refreshed on `UpdateTray` / theme / DPI change, re-added on
 //! `TaskbarCreated`, callbacks routed to the controller), the card and
-//! tray right-click menus, and the font dialog.
+//! tray right-click menus, the font dialog, and launching the investigate
+//! window.
 //!
 //! `TrackPopupMenu` and `ChooseFontW` run modal loops, so both are
 //! [`ShellOp`]s run after the state borrow ends; their result comes back
 //! as an `Input::Cmd` through a fresh `with_state`.
+
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 
@@ -131,6 +134,50 @@ pub(super) fn run(hwnd: HWND, op: ShellOp) {
     }
 }
 
+/// File name of the investigate window, installed next to `drivecap.exe`.
+const INVESTIGATE_EXE: &str = "drivecap-investigate.exe";
+
+/// The investigate window's exe (next to `current_exe`) and its argv:
+/// `--volume <volume GUID path> [--from-warning]`.
+fn investigate_command(
+    current_exe: &Path,
+    volume: &VolumeId,
+    from_warning: bool,
+) -> (PathBuf, Vec<String>) {
+    let exe = current_exe.with_file_name(INVESTIGATE_EXE);
+    let mut args = vec!["--volume".to_owned(), volume.0.clone()];
+    if from_warning {
+        args.push("--from-warning".to_owned());
+    }
+    (exe, args)
+}
+
+/// `Effect::OpenInvestigate`: starts `drivecap-investigate.exe` as its own
+/// process (never waited for). A missing exe is logged, nothing more.
+pub(super) fn open_investigate(volume: &VolumeId, from_warning: bool) {
+    let current = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("investigate: cannot find drivecap.exe's own path: {e}");
+            return;
+        }
+    };
+    let (exe, args) = investigate_command(&current, volume, from_warning);
+    if !exe.is_file() {
+        log::warn!("investigate: {} is not installed", exe.display());
+        return;
+    }
+    match std::process::Command::new(&exe).args(&args).spawn() {
+        Ok(child) => log::info!(
+            "investigate: started {} (pid {}) for {}",
+            exe.display(),
+            child.id(),
+            volume.0
+        ),
+        Err(e) => log::warn!("investigate: cannot start {}: {e}", exe.display()),
+    }
+}
+
 /// The tray glyph is drawn for the taskbar's (Windows) theme, which can
 /// differ from the apps theme the card follows.
 fn taskbar_palette(st: &AppState) -> Palette {
@@ -219,6 +266,20 @@ mod tests {
         assert!(m.begin_font_dialog());
         assert!(!m.end_font_dialog());
         assert!(m.request_quit(), "no dialog: quit at once");
+    }
+
+    #[test]
+    fn investigate_runs_next_to_the_current_exe() {
+        let exe = Path::new(r"C:\Program Files\Drivecap\drivecap.exe");
+        let v = VolumeId(r"\\?\Volume{c}\".into());
+        let (path, args) = investigate_command(exe, &v, true);
+        assert_eq!(
+            path,
+            Path::new(r"C:\Program Files\Drivecap\drivecap-investigate.exe")
+        );
+        assert_eq!(args, ["--volume", r"\\?\Volume{c}\", "--from-warning"]);
+        let (_, args) = investigate_command(exe, &v, false);
+        assert_eq!(args, ["--volume", r"\\?\Volume{c}\"]);
     }
 
     #[test]

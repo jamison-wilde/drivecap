@@ -102,6 +102,49 @@ impl PresenceSource for Win32Presence {
     }
 }
 
+/// Quiet-moment inputs for the daily snapshot ([`crate::snapshot_sched`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    /// Milliseconds since the session's last keyboard or mouse input.
+    pub idle_ms: u64,
+    /// Windows battery saver is on.
+    pub battery_saver: bool,
+}
+
+/// `GetLastInputInfo` + `GetSystemPowerStatus`. A failed idle query reads
+/// as "just active" and a failed power query as "battery saver off", so a
+/// failure only delays the daily (the 36 h force still applies).
+pub fn activity() -> Activity {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `lii` is a valid, sized out-pointer for the call.
+    let idle_ms = if unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
+        // SAFETY: no arguments.
+        idle_between(unsafe { GetTickCount() }, lii.dwTime)
+    } else {
+        0
+    };
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `ps` is a valid out-pointer for the call.
+    let battery_saver =
+        unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.SystemStatusFlag == 1;
+    Activity {
+        idle_ms,
+        battery_saver,
+    }
+}
+
+/// Idle time from two 32-bit tick counts (wrapping every ~49.7 days).
+fn idle_between(now_tick: u32, last_input_tick: u32) -> u64 {
+    u64::from(now_tick.wrapping_sub(last_input_tick))
+}
+
 /// One poll: the bit and the raw state it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresenceSample {
@@ -340,5 +383,12 @@ mod tests {
             Win32Presence.foreground(),
             s.presenting
         );
+    }
+
+    #[test]
+    fn idle_time_survives_the_tick_count_wrap() {
+        assert_eq!(idle_between(5_000, 1_000), 4_000);
+        assert_eq!(idle_between(500, u32::MAX - 499), 1_000);
+        assert_eq!(idle_between(7, 7), 0);
     }
 }

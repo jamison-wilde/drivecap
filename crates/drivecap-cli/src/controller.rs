@@ -20,6 +20,10 @@
 //!   click-through, tray state and animation rate it reported and emits
 //!   [`Effect::Relayout`], [`Effect::Redraw`], [`Effect::SetClickThrough`],
 //!   [`Effect::UpdateTray`] and [`Effect::SetAnim`] only on change.
+//! - **Snapshots:** warning crossings and quiet moments emit
+//!   [`Effect::RequestSnapshot`] (`controller/snapshots.rs`,
+//!   [`crate::snapshot_sched`]); "Where did the space go?" emits
+//!   [`Effect::OpenInvestigate`].
 //! - **Saving:** [`Effect::SaveConfig`] is never emitted while the config
 //!   is not writable (malformed file on disk — builder's call: never
 //!   overwrite it until it parses again).
@@ -28,10 +32,13 @@ use crate::alerts::{AlertEvent, Sample, Zone};
 use crate::config::{Config, FontSpec, Mode, SnoozeChoice, VolumeId};
 use crate::model::{Dot, RowInput, SurfaceView, build_view, format_countdown, format_free};
 use crate::polling::Volumes;
+use crate::snapshot_sched::{HelperOutcome, HelperStatus, SnapshotScheduler};
 use crate::visibility::{Phase, ShowReason, Visibility};
 use crate::volumes::{RawVolume, VolumeInfo, VolumeKind};
+use drivecap_snap::snapshot::Reason;
 
 mod quiet;
+mod snapshots;
 use quiet::Quiet;
 
 /// Periodic volume rescan interval.
@@ -75,6 +82,8 @@ pub enum Command {
     ChangeFont,
     FontChosen(FontSpec),
     EditConfig,
+    /// "Where did the space go?" for a volume, or (`None`) the worst one.
+    Investigate(Option<VolumeId>),
     Quit,
 }
 
@@ -111,6 +120,16 @@ pub enum Input {
     /// The user is presenting (full-screen app, presentation mode); fed
     /// by the adapter from its presence poll.
     Presenting(bool),
+    /// Quiet-moment inputs for the daily snapshot: time since the user's
+    /// last input, whether battery saver is on, and whether the user is
+    /// presenting (polled whatever `quietWhenPresenting` says).
+    Activity {
+        idle_ms: u64,
+        battery_saver: bool,
+        presenting: bool,
+    },
+    /// How a [`Effect::RequestSnapshot`] went (from the trigger worker).
+    HelperResult(HelperOutcome),
     ConfigReloaded(Config),
     Cmd(Command),
 }
@@ -172,6 +191,18 @@ pub enum Effect {
     /// Abandon a press or manual drag in progress (the card is going
     /// away under it): drop it and release the mouse capture.
     CancelDrag,
+    /// Write a snapshot request for `volumes` and start the helper, off
+    /// the UI thread; the result comes back as [`Input::HelperResult`].
+    RequestSnapshot {
+        volumes: Vec<VolumeId>,
+        reason: Reason,
+    },
+    /// Launch the investigate window for `volume`; `from_warning` when
+    /// the volume is at risk (the window uses its warning snapshot).
+    OpenInvestigate {
+        volume: VolumeId,
+        from_warning: bool,
+    },
     Quit,
 }
 
@@ -204,6 +235,10 @@ pub struct Controller {
     last_tray: TrayState,
     last_anim: AnimRate,
     quiet: Quiet,
+    snap: SnapshotScheduler,
+    /// Volumes whose warning crossing this input wants a snapshot of.
+    snap_crossed: Vec<VolumeId>,
+    helper_status: Option<HelperStatus>,
 }
 
 impl Controller {
@@ -238,6 +273,9 @@ impl Controller {
             },
             last_anim: AnimRate::Off,
             quiet: Quiet::default(),
+            snap: SnapshotScheduler::new(now),
+            snap_crossed: Vec::new(),
+            helper_status: None,
         };
         c.last_view = c.view(now);
         c.last_alpha = c.alpha(now);
@@ -264,6 +302,15 @@ impl Controller {
             Input::DragEnd => self.vis.drag_end(now, &self.cfg.timings),
             Input::TrayClick => self.tray_click(now),
             Input::Presenting(on) => self.quiet.presenting = on,
+            Input::Activity {
+                idle_ms,
+                battery_saver,
+                presenting,
+            } => {
+                let presenting = presenting || self.quiet.presenting;
+                self.activity(idle_ms, battery_saver, presenting, now, &mut fx);
+            }
+            Input::HelperResult(outcome) => self.helper_result(outcome, now),
             // A second launch always means "show me": never hides.
             Input::Relaunched => self.show(ShowReason::Tray, now),
             Input::ConfigReloaded(cfg) => {
@@ -292,6 +339,7 @@ impl Controller {
         {
             self.show(reason, now);
         }
+        self.flush_crossing_snapshots(&mut fx);
         self.finish(now, &mut fx);
         fx
     }
@@ -432,6 +480,7 @@ impl Controller {
             })
             .collect();
         self.last_rescan = now;
+        self.snap.set_volumes(self.snapshot_volumes());
     }
 
     fn sample(&mut self, id: &VolumeId, free: Option<u64>, now: u64) {
@@ -449,6 +498,8 @@ impl Controller {
     /// the snooze-all window (recorded; dire with `direBreaksSnooze` gets
     /// through, and a crossing ends an "until next threshold" window).
     fn on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
+        // Before any silencing: a snapshot is silent background work.
+        self.snapshot_on_event(id, ev, now);
         let snoozed = self.vols.is_snoozed(id, now);
         let dire_breaks = ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze;
         if matches!(ev, AlertEvent::Crossing | AlertEvent::EnteredDire) && !snoozed {
@@ -607,6 +658,7 @@ impl Controller {
                 fx.extend([Effect::SaveConfig, Effect::Relayout]);
             }
             Command::EditConfig => fx.push(Effect::OpenConfig),
+            Command::Investigate(target) => self.investigate(target, fx),
             Command::Quit => fx.push(Effect::Quit),
             popup_cmd => self.popup_command(popup_cmd, now, fx),
         }

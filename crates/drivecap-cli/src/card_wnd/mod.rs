@@ -82,12 +82,14 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, FontSpec};
 use crate::controller::{AnimRate, Controller, Effect, Input};
 use crate::error::{DrivecapError, DrivecapResult};
+use crate::helper_task::Win32TaskLauncher;
 use crate::layout::{self, CardLayout, Hit, Metrics};
 use crate::net_probe::{ProbeWorker, Win32FreeProbe};
 use crate::paint::{Fonts, Painter};
 use crate::palette::Palette;
 use crate::position::PositionStore;
 use crate::presence::{PresenceLog, PresenceSource, Win32Presence};
+use crate::snapshot_trigger::SnapshotTrigger;
 use crate::tray::Tray;
 use crate::volumes::{VolumeSource, Win32Volumes};
 use crate::{paths, theme, warn_on_err};
@@ -101,6 +103,8 @@ pub const WM_APP_PROBE_DONE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 /// Re-posted `WM_DPICHANGED`: rescale from the queue, never mid-move.
 const WM_APP_RESCALE: u32 = WM_APP + 3;
+/// Posted by the snapshot trigger worker after queueing an outcome.
+const WM_APP_SNAPSHOT_DONE: u32 = WM_APP + 4;
 
 const TIMER_TICK: usize = 1;
 const TIMER_ANIM: usize = 2;
@@ -152,6 +156,10 @@ pub struct AppState {
     dark: bool,
     positions: PositionStore,
     probe: ProbeWorker,
+    /// Snapshot requests + helper starts (posts [`WM_APP_SNAPSHOT_DONE`]).
+    snapshots: SnapshotTrigger,
+    /// When quiet-moment inputs were last fed (`None` = never).
+    last_activity_check: Option<u64>,
     volumes: Box<dyn VolumeSource>,
     presence: Box<dyn PresenceSource>,
     /// Last presenting bit, so each change is logged once.
@@ -184,7 +192,8 @@ pub struct AppState {
 impl AppState {
     /// Loads config and positions, builds the GDI resources for the
     /// window's DPI and starts the probe worker (which posts
-    /// [`WM_APP_PROBE_DONE`] to `hwnd`).
+    /// [`WM_APP_PROBE_DONE`] to `hwnd`) and the snapshot trigger worker
+    /// ([`WM_APP_SNAPSHOT_DONE`]).
     fn new(hwnd: HWND) -> DrivecapResult<AppState> {
         let clock: Box<dyn Clock> = Box::new(SystemClock::new());
         let now = clock.now_unix_ms();
@@ -200,20 +209,15 @@ impl AppState {
         let fonts = Fonts::new(cfg.font.as_ref(), &metrics)?;
         let dark = theme::read_dark_mode();
         let palette = Palette::new(dark, &cfg.colors);
-        // HWND is not Send: the worker gets the raw value.
-        let raw = hwnd.0 as isize;
-        let notify = Box::new(move || {
-            // SAFETY: no pointers; a stale HWND only makes the post fail.
-            let posted = unsafe {
-                PostMessageW(
-                    Some(HWND(raw as _)),
-                    WM_APP_PROBE_DONE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
-            warn_on_err!(posted);
-        });
+        let snapshots = SnapshotTrigger::spawn(
+            Box::new(Win32TaskLauncher),
+            paths::requests_dir(),
+            Box::new(|| {
+                let vols = crate::helper::ntfs_volumes();
+                vols.into_iter().map(|v| v.id).collect()
+            }),
+            poster(hwnd, WM_APP_SNAPSHOT_DONE),
+        );
         Ok(AppState {
             ctl: Controller::new(cfg, outcome.writable, now),
             painter: Painter::new()?,
@@ -224,7 +228,12 @@ impl AppState {
             palette,
             dark,
             positions: placement::load_positions(),
-            probe: ProbeWorker::spawn(Box::new(Win32FreeProbe::new()), notify),
+            probe: ProbeWorker::spawn(
+                Box::new(Win32FreeProbe::new()),
+                poster(hwnd, WM_APP_PROBE_DONE),
+            ),
+            snapshots,
+            last_activity_check: None,
             volumes: Box::new(Win32Volumes),
             presence: Box::new(Win32Presence),
             presence_log: PresenceLog::default(),
@@ -245,6 +254,17 @@ impl AppState {
             deferred: Vec::new(),
         })
     }
+}
+
+/// A worker's "result queued" callback: posts `msg` to the card. HWND is
+/// not Send, so the closure carries the raw value.
+fn poster(hwnd: HWND, msg: u32) -> Box<dyn Fn() + Send> {
+    let raw = hwnd.0 as isize;
+    Box::new(move || {
+        // SAFETY: no pointers; a stale HWND only makes the post fail.
+        let posted = unsafe { PostMessageW(Some(HWND(raw as _)), msg, WPARAM(0), LPARAM(0)) };
+        warn_on_err!(posted);
+    })
 }
 
 /// Ex-style for the card: layered, tool window, never activating, topmost,
@@ -468,6 +488,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_APP_PROBE_DONE => {
             with_state(hwnd, |st| effects::drain_probe(hwnd, st));
+            return handled;
+        }
+        WM_APP_SNAPSHOT_DONE => {
+            with_state(hwnd, |st| effects::drain_snapshots(hwnd, st));
             return handled;
         }
         WM_DPICHANGED => {

@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+use windows::Win32::System::TaskScheduler::{IRegisteredTask, ITaskService, TaskScheduler};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT};
 
@@ -29,6 +29,12 @@ pub trait HelperLauncher: Send + Sync {
     /// (Task Scheduler service round trip): call it from a worker thread,
     /// never the UI thread (Task 7).
     fn run_snapshot(&self) -> DrivecapResult<()>;
+
+    /// The task's `LastTaskResult`: how its previous run ended (the
+    /// helper's exit code, or a Task Scheduler status such as
+    /// `SCHED_S_TASK_HAS_NOT_RUN`). Blocking COM, like
+    /// [`Self::run_snapshot`]; errors map the same way.
+    fn last_result(&self) -> DrivecapResult<i32>;
 }
 
 /// Production launcher: runs the `\Drivecap\Snapshot` scheduled task.
@@ -37,31 +43,44 @@ pub struct Win32TaskLauncher;
 
 impl HelperLauncher for Win32TaskLauncher {
     fn run_snapshot(&self) -> DrivecapResult<()> {
-        // Declared first so it drops last, after every COM object below.
-        let _com = ComScope::enter();
         let none = VARIANT::default();
-        // SAFETY: plain COM calls on interfaces we own; every argument
-        // outlives its call.
-        unsafe {
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            svc.Connect(&none, &none, &none, &none)?;
-            let lookup = svc
-                .GetFolder(&BSTR::from(TASK_FOLDER))
-                .and_then(|folder| folder.GetTask(&BSTR::from(TASK_NAME)));
-            launch(lookup, |task| task.Run(&none).map(drop))?;
-        }
+        // SAFETY: a COM call on a task we own; `none` outlives it.
+        with_task(|task| unsafe { task.Run(&none).map(drop) })?;
         log::info!(r"helper: started task {TASK_FOLDER}\{TASK_NAME}");
         Ok(())
+    }
+
+    fn last_result(&self) -> DrivecapResult<i32> {
+        // SAFETY: a COM property read on a task we own.
+        with_task(|task| unsafe { task.LastTaskResult() })
+    }
+}
+
+/// Looks the task up and runs `f` on it, inside a COM scope for this
+/// thread; failures map as in [`launch`].
+fn with_task<R>(f: impl FnOnce(IRegisteredTask) -> windows::core::Result<R>) -> DrivecapResult<R> {
+    // Declared first so it drops last, after every COM object below.
+    let _com = ComScope::enter();
+    let none = VARIANT::default();
+    // SAFETY: plain COM calls on interfaces we own; every argument
+    // outlives its call.
+    unsafe {
+        let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        svc.Connect(&none, &none, &none, &none)?;
+        let lookup = svc
+            .GetFolder(&BSTR::from(TASK_FOLDER))
+            .and_then(|folder| folder.GetTask(&BSTR::from(TASK_NAME)));
+        launch(lookup, f)
     }
 }
 
 /// Run a looked-up task. Not-found from the lookup means "not installed";
 /// any failure of `run` itself (the task exists but would not start)
 /// stays a `Win32` error, whatever its code.
-fn launch<T>(
+fn launch<T, R>(
     lookup: windows::core::Result<T>,
-    run: impl FnOnce(T) -> windows::core::Result<()>,
-) -> DrivecapResult<()> {
+    run: impl FnOnce(T) -> windows::core::Result<R>,
+) -> DrivecapResult<R> {
     let task = lookup.map_err(map_task_error)?;
     run(task).map_err(DrivecapError::Win32)
 }
@@ -118,6 +137,7 @@ pub(crate) mod test_mocks {
     pub struct MockLauncher {
         calls: AtomicUsize,
         failure: Mutex<Option<String>>,
+        last_result: Mutex<i32>,
     }
 
     impl MockLauncher {
@@ -130,15 +150,26 @@ pub(crate) mod test_mocks {
         pub fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+        /// The code `last_result` reports (default 0).
+        pub fn set_last_result(&self, code: i32) {
+            *self.last_result.lock().expect("mock lock") = code;
+        }
+        fn outcome<T>(&self, ok: T) -> DrivecapResult<T> {
+            match self.failure.lock().expect("mock lock").as_deref() {
+                Some(msg) => Err(DrivecapError::Config(msg.to_string())),
+                None => Ok(ok),
+            }
+        }
     }
 
     impl HelperLauncher for MockLauncher {
         fn run_snapshot(&self) -> DrivecapResult<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            match self.failure.lock().expect("mock lock").as_deref() {
-                Some(msg) => Err(DrivecapError::Config(msg.to_string())),
-                None => Ok(()),
-            }
+            self.outcome(())
+        }
+
+        fn last_result(&self) -> DrivecapResult<i32> {
+            self.outcome(*self.last_result.lock().expect("mock lock"))
         }
     }
 }
@@ -176,7 +207,7 @@ mod tests {
     fn not_found_from_run_is_not_reported_as_missing_task() {
         // The task exists (lookup Ok) but Run fails, e.g. the action's exe
         // is gone: that is "start failed", not "not installed".
-        let e = launch(Ok(()), |()| Err(win_err(0x8007_0002))).unwrap_err();
+        let e = launch(Ok(()), |()| Err::<(), _>(win_err(0x8007_0002))).unwrap_err();
         assert!(matches!(e, DrivecapError::Win32(_)), "got: {e}");
     }
 

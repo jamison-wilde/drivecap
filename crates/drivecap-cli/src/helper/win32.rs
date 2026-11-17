@@ -234,8 +234,10 @@ pub fn profile_list_path(sid: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Connected NTFS volumes, lettered and folder-mounted (keyed by GUID).
-fn ntfs_volumes() -> Vec<NtfsVolume> {
+/// The volumes the helper snapshots ([`super::ntfs_only`]: NTFS on a
+/// fixed, non-USB disk), lettered and folder-mounted (keyed by GUID). The
+/// tray app requests only these.
+pub fn ntfs_volumes() -> Vec<NtfsVolume> {
     let candidates = Win32Volumes
         .connected()
         .into_iter()

@@ -3,9 +3,10 @@
 //! [`Command`] each item id stands for. `contextmenu` turns the nodes into
 //! a Win32 popup menu; this module never touches Win32.
 //!
-//! Card: `Snooze ▸` · `Hide this volume` (over a row) · `Volumes ▸` ·
-//! separator · `Font…` · `Edit config.json` · `Quit drivecap`. Tray: the
-//! same without `Hide this volume`.
+//! Card: `Where did the space go?` (the row's volume, else the worst) ·
+//! separator · `Snooze ▸` · `Hide this volume` (over a row) · `Volumes ▸`
+//! · separator · `Font…` · `Edit config.json` · `Quit drivecap`. Tray:
+//! the same without `Hide this volume` (and the worst volume).
 
 use crate::config::{SnoozeChoice, VolumeId};
 use crate::controller::{Command, SnoozeTarget};
@@ -19,6 +20,8 @@ pub const ID_HIDE: u32 = 10;
 pub const ID_FONT: u32 = 20;
 pub const ID_EDIT_CONFIG: u32 = 21;
 pub const ID_QUIT: u32 = 22;
+/// "Where did the space go?": the investigate window.
+pub const ID_INVESTIGATE: u32 = 30;
 /// Volumes ▸ item `i` is `ID_VOLUME_BASE + i` (index into `connected`).
 pub const ID_VOLUME_BASE: u32 = 100;
 
@@ -125,7 +128,11 @@ pub fn card_menu(
     connected: &[(VolumeId, String, bool)],
     snooze: SnoozeSpec,
 ) -> Vec<MenuNode> {
-    let mut m = vec![snooze_sub(snooze)];
+    let mut m = vec![
+        item(ID_INVESTIGATE, "Where did the space go?", true),
+        MenuNode::Separator,
+        snooze_sub(snooze),
+    ];
     if row.is_some() {
         m.push(item(ID_HIDE, "Hide this volume", true));
     }
@@ -158,6 +165,7 @@ pub fn command_for(
         ID_SNOOZE_1_HOUR => snooze(SnoozeChoice::OneHour),
         ID_SNOOZE_NEXT_LEVEL => snooze(SnoozeChoice::NextLevel),
         ID_HIDE => row.map(|r| Command::HideRow(r.index)),
+        ID_INVESTIGATE => Some(Command::Investigate(row.map(|r| r.id.clone()))),
         ID_FONT => Some(Command::ChangeFont),
         ID_EDIT_CONFIG => Some(Command::EditConfig),
         ID_QUIT => Some(Command::Quit),
@@ -242,6 +250,8 @@ mod tests {
         assert_eq!(
             labels(&m),
             [
+                "Where did the space go?",
+                "-",
                 "Snooze",
                 "Hide this volume",
                 "Volumes",
@@ -270,6 +280,8 @@ mod tests {
         assert_eq!(
             labels(&m),
             [
+                "Where did the space go?",
+                "-",
                 "Snooze",
                 "Volumes",
                 "-",
@@ -277,6 +289,33 @@ mod tests {
                 "Edit config.json",
                 "Quit drivecap"
             ]
+        );
+    }
+
+    #[test]
+    fn menu_has_where_did_space_go_on_card_and_tray() {
+        let c = connected();
+        for m in [
+            card_menu(Some(&row_ref()), &c, ON),
+            card_menu(None, &c, ON),
+            tray_menu(&c, SnoozeSpec::default()),
+        ] {
+            assert_eq!(labels(&m)[0], "Where did the space go?");
+            assert_eq!(item(&m, ID_INVESTIGATE), (false, true));
+        }
+    }
+
+    #[test]
+    fn card_menu_targets_row_volume() {
+        let c = connected();
+        assert_eq!(
+            command_for(ID_INVESTIGATE, Some(&row_ref()), &c),
+            Some(Command::Investigate(Some(VolumeId("c".into()))))
+        );
+        // Tray (or the card off a row): the controller picks the worst volume.
+        assert_eq!(
+            command_for(ID_INVESTIGATE, None, &c),
+            Some(Command::Investigate(None))
         );
     }
 

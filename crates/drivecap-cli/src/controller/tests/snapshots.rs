@@ -1,0 +1,181 @@
+//! Snapshot triggers and the "Where did the space go?" entry point:
+//! warning crossings and quiet moments request snapshots (never silenced
+//! by quiet / snooze-all), the menu opens the investigate window, and
+//! helper results become a status.
+
+use super::*;
+use crate::snapshot_sched::{HelperOutcome, HelperStatus, LastRun, QUIET_IDLE_MS};
+use drivecap_snap::snapshot::Reason;
+
+fn d_info() -> VolumeInfo {
+    VolumeInfo {
+        id: VolumeId(r"\\?\Volume{d}\".into()),
+        kind: VolumeKind::Local,
+        root: r"D:\".into(),
+        letter: "D:".into(),
+        label: "Data".into(),
+        removable: false,
+    }
+}
+
+fn usb_info() -> VolumeInfo {
+    VolumeInfo {
+        id: VolumeId(r"\\?\Volume{u}\".into()),
+        removable: true,
+        ..d_info()
+    }
+}
+
+fn requests(fx: &[Effect]) -> Vec<(Vec<VolumeId>, Reason)> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::RequestSnapshot { volumes, reason } => Some((volumes.clone(), *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn idle(c: &mut Controller, idle_ms: u64, battery_saver: bool, now: u64) -> Vec<Effect> {
+    c.handle(
+        Input::Activity {
+            idle_ms,
+            battery_saver,
+            presenting: false,
+        },
+        now,
+    )
+}
+
+#[test]
+fn crossing_requests_a_warning_snapshot_once() {
+    let mut c = ctl();
+    assert!(requests(&sample(&mut c, 50.0, T0)).is_empty());
+    let fx = sample(&mut c, 14.0, T0 + 1_000);
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Warning)]);
+    assert!(requests(&sample(&mut c, 13.9, T0 + 2_000)).is_empty());
+}
+
+#[test]
+fn crossing_while_presenting_or_snoozed_all_still_requests() {
+    let mut c = ctl();
+    c.handle(Input::Presenting(true), T0);
+    let fx = sample(&mut c, 14.0, T0);
+    assert!(!c.visibility().is_visible());
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Warning)]);
+
+    let mut c = ctl();
+    sample(&mut c, 14.0, T0);
+    cmd(&mut c, Command::SnoozeAll, T0 + 1_000);
+    // The next level down, past the per-volume minimum interval.
+    let later = T0 + crate::snapshot_sched::CROSSING_MIN_INTERVAL_MS;
+    let fx = sample(&mut c, 9.0, later);
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Warning)]);
+}
+
+#[test]
+fn only_local_fixed_volumes_are_requested() {
+    let mut c = Controller::new(Config::default(), true, T0);
+    scan(&mut c, vec![nas_info(), usb_info(), c_info("C:")], T0);
+    for id in [nas_info().id, usb_info().id] {
+        let fx = c.handle(Input::Sample { id, free: Some(1) }, T0);
+        assert!(requests(&fx).is_empty());
+    }
+    let fx = idle(&mut c, QUIET_IDLE_MS, false, T0 + 1_000);
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Daily)]);
+}
+
+#[test]
+fn quiet_moment_requests_the_daily_snapshot() {
+    let mut c = Controller::new(Config::default(), true, T0);
+    scan(&mut c, vec![c_info("C:"), d_info()], T0);
+    assert!(requests(&idle(&mut c, 0, false, T0)).is_empty());
+    assert!(requests(&idle(&mut c, QUIET_IDLE_MS, true, T0)).is_empty());
+    let fx = idle(&mut c, QUIET_IDLE_MS, false, T0);
+    assert_eq!(requests(&fx), [(vec![c_id(), d_info().id], Reason::Daily)]);
+}
+
+#[test]
+fn daily_never_starts_while_presenting() {
+    let mut c = ctl();
+    c.handle(Input::Presenting(true), T0);
+    let forced = T0 + crate::snapshot_sched::DAILY_FORCE_MS;
+    assert!(requests(&idle(&mut c, QUIET_IDLE_MS, false, forced)).is_empty());
+    c.handle(Input::Presenting(false), forced);
+    // quietWhenPresenting off: the adapter still reports presenting.
+    let presenting = Input::Activity {
+        idle_ms: QUIET_IDLE_MS,
+        battery_saver: false,
+        presenting: true,
+    };
+    assert!(requests(&c.handle(presenting, forced + 1_000)).is_empty());
+    let fx = idle(&mut c, QUIET_IDLE_MS, false, forced + 2_000);
+    assert_eq!(requests(&fx), [(vec![c_id()], Reason::Daily)]);
+}
+
+#[test]
+fn investigate_opens_the_row_volume_from_its_warning() {
+    let mut c = ctl();
+    sample(&mut c, 50.0, T0);
+    let fx = cmd(&mut c, Command::Investigate(Some(c_id())), T0);
+    assert!(fx.contains(&Effect::OpenInvestigate {
+        volume: c_id(),
+        from_warning: false
+    }));
+    sample(&mut c, 14.0, T0 + 1_000);
+    let fx = cmd(&mut c, Command::Investigate(Some(c_id())), T0 + 1_000);
+    assert!(fx.contains(&Effect::OpenInvestigate {
+        volume: c_id(),
+        from_warning: true
+    }));
+}
+
+#[test]
+fn investigate_without_a_row_opens_the_worst_volume() {
+    let mut c = Controller::new(Config::default(), true, T0);
+    scan(&mut c, vec![c_info("C:"), d_info()], T0);
+    sample(&mut c, 50.0, T0);
+    let d = d_info().id;
+    c.handle(
+        Input::Sample {
+            id: d.clone(),
+            free: Some(gb(12.0)),
+        },
+        T0,
+    );
+    let fx = cmd(&mut c, Command::Investigate(None), T0);
+    assert!(fx.contains(&Effect::OpenInvestigate {
+        volume: d,
+        from_warning: true
+    }));
+    // Nothing watched: nothing to open.
+    let mut empty = Controller::new(Config::default(), true, T0);
+    let fx = cmd(&mut empty, Command::Investigate(None), T0);
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::OpenInvestigate { .. }))
+    );
+}
+
+#[test]
+fn helper_results_set_the_status() {
+    let mut c = ctl();
+    assert_eq!(c.helper_status(), None);
+    let result = |c: &mut Controller, o: HelperOutcome| c.handle(Input::HelperResult(o), T0);
+    result(
+        &mut c,
+        HelperOutcome::Unavailable("helper task not installed".into()),
+    );
+    assert_eq!(
+        c.helper_status(),
+        Some(&HelperStatus::Unavailable(
+            "helper task not installed".into()
+        ))
+    );
+    let insecure = LastRun::StoreInsecure;
+    result(&mut c, HelperOutcome::Started { last_run: insecure });
+    assert_eq!(c.helper_status(), Some(&HelperStatus::StoreInsecure));
+    // Another instance held the lock: transient, the status clears.
+    let busy = LastRun::InstanceBusy;
+    result(&mut c, HelperOutcome::Started { last_run: busy });
+    assert_eq!(c.helper_status(), None);
+}

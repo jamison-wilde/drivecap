@@ -118,6 +118,48 @@ pub fn request_file_name(unix_ms: u64) -> String {
     format!("{unix_ms}.json")
 }
 
+/// Name attempts [`write_request_file`] makes before giving up.
+const WRITE_ATTEMPTS: u64 = 16;
+
+/// Writes a request into `dir` (`requests\`) as a new file: create-new
+/// only (an existing name, a planted link included, is never opened or
+/// followed; the next millisecond's name is tried instead), not shared,
+/// never read back. The tray app never reads, lists or deletes anything
+/// in `requests\` (its ACL lets the owner only add files, ADR-0005).
+/// Returns the file's path. A missing `dir` is `NotFound`: no helper
+/// store to ask.
+pub fn write_request_file(
+    dir: &std::path::Path,
+    volumes: &[VolumeId],
+    reason: Reason,
+    unix_ms: u64,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let body = request_json(volumes, reason);
+    let mut last = std::io::Error::other("no attempt");
+    for ms in unix_ms..unix_ms + WRITE_ATTEMPTS {
+        let path = dir.join(request_file_name(ms));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path);
+        match opened {
+            Ok(mut f) => {
+                f.write_all(body.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
 /// The ordering key of a request file name: its milliseconds, for names
 /// [`request_file_name`] writes (canonical digits); `None` for anything
 /// else, which the helper leaves alone.
@@ -274,6 +316,36 @@ mod tests {
         let r = validate_request(&raw, &known()).unwrap();
         assert_eq!(r.volumes, known());
         assert_eq!(r.reason, Reason::Daily);
+    }
+
+    #[test]
+    fn request_files_are_new_uniquely_named_and_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_request_file(dir.path(), &known(), Reason::Warning, 1_000).unwrap();
+        let b = write_request_file(dir.path(), &known(), Reason::Daily, 1_000).unwrap();
+        assert_eq!(a.file_name().unwrap(), "1000.json");
+        assert_eq!(b.file_name().unwrap(), "1001.json", "same ms: next name");
+        let r = validate_request(&std::fs::read_to_string(&b).unwrap(), &known()).unwrap();
+        assert_eq!(r.reason, Reason::Daily);
+    }
+
+    #[test]
+    fn writing_a_request_never_touches_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("7.json"), "planted").unwrap();
+        let p = write_request_file(dir.path(), &known(), Reason::Request, 7).unwrap();
+        assert_eq!(p.file_name().unwrap(), "8.json");
+        let planted = std::fs::read_to_string(dir.path().join("7.json")).unwrap();
+        assert_eq!(planted, "planted");
+    }
+
+    #[test]
+    fn writing_into_a_missing_requests_folder_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("requests");
+        let e = write_request_file(&gone, &known(), Reason::Daily, 1).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!gone.exists(), "the folder is never created");
     }
 
     #[test]

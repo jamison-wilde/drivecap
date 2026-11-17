@@ -62,6 +62,10 @@
 //! - [`helper`] — `drivecap helper`: drain requests, snapshot, prune, exit.
 //! - [`helper_store`] — the protected store, its ACL checks and file I/O.
 //! - [`helper_task`] — starting the helper through its scheduled task.
+//! - [`snapshot_sched`] — when the tray asks for snapshots: daily at a
+//!   quiet moment, at warning crossings (pure).
+//! - [`snapshot_trigger`] — worker thread that writes a request file and
+//!   starts the helper task.
 //!
 //! ## Where to read next
 //!
@@ -98,6 +102,8 @@ pub mod presence;
 pub mod raster;
 pub mod single_instance;
 pub mod snapshot_requests;
+pub mod snapshot_sched;
+pub mod snapshot_trigger;
 pub mod theme;
 pub mod tray;
 pub mod visibility;
