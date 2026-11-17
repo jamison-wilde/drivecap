@@ -107,13 +107,19 @@ pub(super) fn volume_guid_prefix(path: &str) -> Option<String> {
 
 /// A link's absolute target from its reparse substitute name: NT forms
 /// (`\??\D:\t`, `\??\UNC\srv\s`, `\??\Volume{…}\`) become Win32 paths, and
-/// a relative symlink resolves against the link's folder (`.`/`..` folded).
+/// a relative symlink resolves against the link's folder, or its drive root
+/// for a root-relative `\x` (`.`/`..` folded).
 fn link_target(link: &str, sub: &str, relative: bool) -> String {
     if relative {
         let parent = link
             .trim_end_matches('\\')
             .rsplit_once('\\')
             .map_or("", |p| p.0);
+        // `\x` is relative to the link's drive root, not its folder.
+        if sub.starts_with('\\') {
+            let root = parent[..root_len(parent)].trim_end_matches('\\');
+            return fold_dots(&format!("{root}{sub}"));
+        }
         return fold_dots(&format!("{parent}\\{sub}"));
     }
     match sub.strip_prefix(r"\??\") {
@@ -267,6 +273,13 @@ mod tests {
         assert_eq!(t(r"\??\Volume{x}\", false), r"\\?\Volume{x}\");
         assert_eq!(t(r"..\b\.\c", true), r"C:\b\c");
         assert_eq!(t(r"sib", true), r"C:\a\sib");
+    }
+
+    #[test]
+    fn root_relative_symlink_resolves_against_the_drive_root() {
+        assert_eq!(link_target(r"C:\a\link", r"\x", true), r"C:\x");
+        let g = r"\\?\Volume{x}\a\link";
+        assert_eq!(link_target(g, r"\y\z", true), r"\\?\Volume{x}\y\z");
     }
 
     #[test]

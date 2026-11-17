@@ -1080,7 +1080,11 @@ mod tests {
     fn win32_folder_mounts_resolve_to_their_own_row() {
         let vols = Win32Volumes.connected();
         for v in vols.iter().filter(|v| v.letter.is_empty()) {
-            let r = Win32Volumes.resolve_path(&v.label).expect("resolves");
+            // The mount path, not the label: a named mount's label is
+            // `C:\mnt\data (Archive)`.
+            let paths = mount_paths(&v.id.0);
+            let mount = primary_mount(&paths).expect("connected volumes have a mount");
+            let r = Win32Volumes.resolve_path(mount).expect("resolves");
             assert_eq!(r.id, v.id, "{} ({})", v.root, v.label);
             assert!(query_free(&v.root).is_some(), "{}", v.root);
             eprintln!("folder mount {} = {} {}", v.root, v.label, v.id.0);
