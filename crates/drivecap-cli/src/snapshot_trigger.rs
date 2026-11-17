@@ -172,11 +172,6 @@ impl RetryState {
         p.last_try = now;
         Some((p.held.take(), true))
     }
-
-    /// A busy start is waiting to be re-tried.
-    pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
 }
 
 /// Long-lived trigger worker.
@@ -538,13 +533,13 @@ mod tests {
         let t0 = 1_000_000;
         assert_eq!(r.on_request(job(&[C])), Some((Some(job(&[C])), false)));
         r.on_busy(t0);
-        assert!(r.is_pending());
+        // Pending: a retry falls due 30 s later.
         assert_eq!(r.on_tick(t0 + RETRY_INTERVAL_MS - 1), None);
         assert_eq!(r.on_tick(t0 + RETRY_INTERVAL_MS), Some((None, true)));
         assert_eq!(r.on_tick(t0 + RETRY_INTERVAL_MS + 1), None, "30 s apart");
         r.on_busy(t0 + RETRY_INTERVAL_MS);
         assert_eq!(r.on_done(true), None);
-        assert!(!r.is_pending());
+        // No longer pending: no retry ever falls due.
         assert_eq!(r.on_tick(t0 + 10 * RETRY_INTERVAL_MS), None);
     }
 
@@ -568,7 +563,12 @@ mod tests {
         r.on_busy(t0);
         r.on_request(job(&[C]));
         assert_eq!(r.on_done(false), None);
-        assert!(!r.is_pending());
+        assert_eq!(r.on_tick(t0 + 10 * RETRY_INTERVAL_MS), None, "not pending");
+        assert_eq!(
+            r.on_request(job(&[D])),
+            Some((Some(job(&[D])), false)),
+            "a new job goes straight out"
+        );
     }
 
     #[test]

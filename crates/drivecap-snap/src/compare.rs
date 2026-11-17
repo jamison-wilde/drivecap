@@ -64,7 +64,7 @@ impl RowKind {
 pub struct ChangeRow {
     /// Full path in the latest snapshot.
     pub path: String,
-    /// Root-relative key, for [`series`] / [`series_many`].
+    /// Root-relative key, for [`series_many`].
     pub key: String,
     /// What `size` and `delta` cover.
     pub kind: RowKind,
@@ -288,13 +288,6 @@ fn change_rows(
         rows.push((i, kind, l, diff(l, b)));
     }
     rows
-}
-
-/// [`series_many`] for one key.
-pub fn series(store: &dyn SnapStore, volume_id: &str, key: &str, days: u32) -> Vec<(i64, u64)> {
-    series_many(store, volume_id, &[key], days)
-        .remove(key)
-        .unwrap_or_default()
 }
 
 /// `(taken_unix, subtree bytes)` for each folder key (root-relative, as in
@@ -602,15 +595,15 @@ mod tests {
     fn series_one_point_per_day() {
         let (store, day0) = sparkline_store();
         assert_eq!(
-            series(&store, VOL, r"A", 30),
+            series_many(&store, VOL, &[r"A"], 30)[r"A"],
             vec![
                 (day0 + 20 * H, 20),
                 (day0 + DAY + 10 * H, 30),
                 (day0 + 3 * DAY + 9 * H, 40)
             ]
         );
-        assert!(series(&store, VOL, "a", 0).is_empty());
-        assert!(series(&store, "none", "a", 30).is_empty());
+        assert!(series_many(&store, VOL, &["a"], 0)["a"].is_empty());
+        assert!(series_many(&store, "none", &["a"], 30)["a"].is_empty());
     }
 
     #[test]
@@ -666,7 +659,7 @@ mod tests {
             fail_at: day0 + 20 * H,
         };
         assert_eq!(
-            series(&store, VOL, "a", 30)[0],
+            series_many(&store, VOL, &["a"], 30)["a"][0],
             (day0 + 8 * H, 10),
             "day 0's latest is unreadable: its earlier snapshot stands in"
         );
