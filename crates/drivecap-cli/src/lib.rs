@@ -42,6 +42,8 @@
 //! - [`volumes`] — volume enumeration (GUID, label, USB bus), pure
 //!   selection rules, local free-space query.
 //! - [`net_probe`] — worker-thread network free-space probe (3 s budget).
+//! - [`presence`] — "is the user presenting?" seam over
+//!   `SHQueryUserNotificationState`.
 //! - [`paint`] — GDI card painter: fonts, 32-bpp DIB, `UpdateLayeredWindow`.
 //! - [`card_wnd`] — the layered card window, wndproc, timers, message
 //!   pump and [`card_wnd::apply_effects`].
@@ -79,6 +81,7 @@ pub mod paths;
 pub mod polling;
 pub mod popup_wnd;
 pub mod position;
+pub mod presence;
 pub mod raster;
 pub mod single_instance;
 pub mod theme;

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::controller::{AnimRate, Effect, Input};
-use crate::{paths, volumes};
+use crate::{paths, presence, volumes};
 
 /// How often the tick checks `config.json`'s mtime.
 const CONFIG_CHECK_MS: u64 = 2_000;
@@ -101,10 +101,12 @@ pub(super) fn start(hwnd: HWND, st: &mut AppState) {
     apply_effects(hwnd, st, fx);
 }
 
-/// The 1 s timer: controller tick, any probe results a dropped
-/// `WM_APP_PROBE_DONE` left behind, and the config mtime check.
+/// The 1 s timer: the presence poll, controller tick, any probe results a
+/// dropped `WM_APP_PROBE_DONE` left behind, and the config mtime check.
 pub(super) fn on_tick(hwnd: HWND, st: &mut AppState) {
-    let mut fx = feed(st, Input::Tick);
+    let on = presence::poll(st.presence.as_ref(), st.ctl.config().quiet_when_presenting);
+    let mut fx = feed(st, Input::Presenting(on));
+    fx.extend(feed(st, Input::Tick));
     fx.extend(probe_samples(st));
     fx.extend(check_config_reload(st));
     apply_effects(hwnd, st, fx);

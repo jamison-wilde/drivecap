@@ -298,6 +298,9 @@ pub struct Config {
     /// A volume entering dire wakes its manual snooze (never while
     /// presenting). Off by default: a snooze holds.
     pub dire_breaks_snooze: bool,
+    /// While the user presents (full-screen app, presentation mode) the
+    /// card stays hidden and catches up afterwards.
+    pub quiet_when_presenting: bool,
 }
 
 /// Accepts any JSON number for a percentage so `1000` clamps instead of
@@ -326,6 +329,7 @@ impl Default for Config {
             level_gaps: true,
             pinned: false,
             dire_breaks_snooze: false,
+            quiet_when_presenting: true,
         }
     }
 }
@@ -536,6 +540,18 @@ mod tests {
         let c = Config::from_json_str(r#"{"direBreaksSnooze": true}"#).unwrap();
         assert!(c.dire_breaks_snooze);
         assert!(c.to_json_string().contains("\"direBreaksSnooze\": true"));
+        assert_eq!(Config::from_json_str(&c.to_json_string()).unwrap(), c);
+    }
+
+    #[test]
+    fn quiet_when_presenting_defaults_on_and_round_trips() {
+        assert!(Config::default().quiet_when_presenting);
+        let c = Config::from_json_str(r#"{"quietWhenPresenting": false}"#).unwrap();
+        assert!(!c.quiet_when_presenting);
+        assert!(
+            c.to_json_string()
+                .contains("\"quietWhenPresenting\": false")
+        );
         assert_eq!(Config::from_json_str(&c.to_json_string()).unwrap(), c);
     }
 

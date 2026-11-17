@@ -87,6 +87,7 @@ use crate::net_probe::{ProbeWorker, Win32FreeProbe};
 use crate::paint::{Fonts, Painter};
 use crate::palette::Palette;
 use crate::position::PositionStore;
+use crate::presence::{PresenceSource, Win32Presence};
 use crate::tray::Tray;
 use crate::volumes::{VolumeSource, Win32Volumes};
 use crate::{paths, theme, warn_on_err};
@@ -152,6 +153,7 @@ pub struct AppState {
     positions: PositionStore,
     probe: ProbeWorker,
     volumes: Box<dyn VolumeSource>,
+    presence: Box<dyn PresenceSource>,
     clock: Box<dyn Clock>,
     /// `config.json` mtime last seen (stamped after our own saves).
     config_mtime: Option<SystemTime>,
@@ -222,6 +224,7 @@ impl AppState {
             positions: placement::load_positions(),
             probe: ProbeWorker::spawn(Box::new(Win32FreeProbe::new()), notify),
             volumes: Box::new(Win32Volumes),
+            presence: Box::new(Win32Presence),
             clock,
             config_mtime: effects::mtime(&cfg_path),
             last_config_check: now,

@@ -31,6 +31,9 @@ use crate::polling::Volumes;
 use crate::visibility::{Phase, ShowReason, Visibility};
 use crate::volumes::{RawVolume, VolumeInfo, VolumeKind};
 
+mod quiet;
+use quiet::Quiet;
+
 /// Periodic volume rescan interval.
 pub const RESCAN_INTERVAL_MS: u64 = 300_000;
 
@@ -105,6 +108,9 @@ pub enum Input {
     /// click on a hidden card would (forced expanded, full opacity, 6 s
     /// hold); never hides it.
     Relaunched,
+    /// The user is presenting (full-screen app, presentation mode); fed
+    /// by the adapter from its presence poll.
+    Presenting(bool),
     ConfigReloaded(Config),
     Cmd(Command),
 }
@@ -194,6 +200,7 @@ pub struct Controller {
     last_click_through: bool,
     last_tray: TrayState,
     last_anim: AnimRate,
+    quiet: Quiet,
 }
 
 impl Controller {
@@ -227,6 +234,7 @@ impl Controller {
                 tooltip: String::new(),
             },
             last_anim: AnimRate::Off,
+            quiet: Quiet::default(),
         };
         c.last_view = c.view(now);
         c.last_alpha = c.alpha(now);
@@ -238,6 +246,7 @@ impl Controller {
     /// Applies one input and returns the effects it produces.
     pub fn handle(&mut self, input: Input, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
+        let was_quiet = self.is_quiet();
         match input {
             Input::Tick => self.tick(now, &mut fx),
             Input::VolumesScanned {
@@ -251,6 +260,7 @@ impl Controller {
             Input::ButtonDown => self.vis.button_down(now),
             Input::DragEnd => self.vis.drag_end(now, &self.cfg.timings),
             Input::TrayClick => self.tray_click(now),
+            Input::Presenting(on) => self.quiet.presenting = on,
             // A second launch always means "show me": never hides.
             Input::Relaunched => self.show(ShowReason::Tray, now),
             Input::ConfigReloaded(cfg) => {
@@ -261,6 +271,13 @@ impl Controller {
                 fx.extend([Effect::Rescan, Effect::Relayout, Effect::UpdateTray]);
             }
             Input::Cmd(cmd) => self.command(cmd, now, &mut fx),
+        }
+        // Presenting ended (or the option was switched off): one catch-up.
+        if was_quiet
+            && !self.is_quiet()
+            && let Some(reason) = self.quiet.catch_up(&self.vols, now)
+        {
+            self.show(reason, now);
         }
         self.finish(now, &mut fx);
         fx
@@ -349,6 +366,11 @@ impl Controller {
                 None => (Dot::Muted, "Drivecap — all drives healthy".to_owned()),
             },
         };
+        let tooltip = if self.is_quiet() {
+            format!("{tooltip} · quiet while presenting")
+        } else {
+            tooltip
+        };
         TrayState {
             dot,
             all_snoozed,
@@ -403,10 +425,17 @@ impl Controller {
     }
 
     /// Shows the card for volume `id`'s alert unless something silences
-    /// it: the volume's own snooze (a timed one holds the alert until it
-    /// ends; `direBreaksSnooze` lets dire entry wake it), or snooze-all
+    /// it: presenting (noted for the catch-up unless the volume is
+    /// snoozed), the volume's own snooze (a timed one holds the alert until
+    /// it ends; `direBreaksSnooze` lets dire entry wake it), or snooze-all
     /// for an unreachable drop.
     fn on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
+        if self.is_quiet() {
+            if !self.vols.is_snoozed(id, now) {
+                self.quiet.missed(id, ev);
+            }
+            return;
+        }
         if self.vols.is_snoozed(id, now) {
             if ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze {
                 self.vols.wake(id, now);
@@ -425,6 +454,11 @@ impl Controller {
         self.show(reason, now);
     }
 
+    /// Quiet while presenting is in effect.
+    fn is_quiet(&self) -> bool {
+        self.quiet.active(self.cfg.quiet_when_presenting)
+    }
+
     /// The mode the card is drawn in: forced expanded for a tray /
     /// relaunch showing, else the configured mode.
     fn display_mode(&self) -> Mode {
@@ -438,6 +472,7 @@ impl Controller {
     fn show(&mut self, reason: ShowReason, now: u64) {
         if reason == ShowReason::Tray {
             self.force_expanded = true;
+            self.quiet.shown_on_request = self.is_quiet();
         }
         self.vis.show(reason, now, &self.cfg.timings);
         self.vols.reminders_shown(&self.cfg.timings, now);
@@ -590,10 +625,19 @@ impl Controller {
             // The forced-expanded showing is over; the next one forces again.
             self.force_expanded = false;
         }
+        // Quiet while presenting: no pins, and the card fades out unless
+        // the user asked for it (tray click / relaunch) this showing.
+        let quiet = self.is_quiet();
+        if !quiet || !self.vis.is_visible() {
+            self.quiet.shown_on_request = false;
+        }
         let t = &self.cfg.timings;
-        self.vis.set_user_pinned(self.cfg.pinned, now, t);
+        self.vis.set_user_pinned(self.cfg.pinned && !quiet, now, t);
         let pinned = self.vols.any_awake_dire(now);
-        self.vis.set_pinned(pinned, now, t);
+        self.vis.set_pinned(pinned && !quiet, now, t);
+        if quiet && !self.quiet.shown_on_request {
+            self.vis.hide(now);
+        }
         // A pinned card never hides, so a tray showing's forced expansion
         // ends once it is back at rest (hold over, cursor gone, linger over).
         // A cursor still arriving (not yet rested) also keeps it, so the

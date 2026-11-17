@@ -7,6 +7,7 @@ use crate::config::GIB;
 use crate::volumes::{Bus, DRIVE_FIXED};
 
 mod countdown;
+mod presenting;
 mod snooze;
 
 const T0: u64 = 1_000_000_000;
