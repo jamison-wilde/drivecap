@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/drivecap-cli", "crates/drivecap-snap"]
+members = ["crates/drivecap-cli", "crates/drivecap-snap", "crates/drivecap-investigate"]
 resolver = "2"
 
 # Optimised build for timing live checks, with the dev-only helper flags:

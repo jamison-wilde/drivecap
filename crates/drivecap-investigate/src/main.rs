@@ -1,0 +1,202 @@
+//! `drivecap-investigate.exe` — the "Where did the space go?" window.
+//!
+//! Started by the tray app as its own short-lived, unelevated process:
+//!
+//! ```text
+//! drivecap-investigate.exe --volume <\\?\Volume{…}\> [--from-warning <unix-seconds>]
+//! ```
+//!
+//! It reads the helper's snapshot store (never writes to it), can ask the
+//! helper for a new snapshot (a request file + the scheduled task), and
+//! shows three views of one drive: Changes, Map, Files. Nothing in it
+//! deletes, moves or modifies files.
+//!
+//! Layout: pure models (`viewmodel`, `changes`, `format`, `tags`, `data`)
+//! with no egui types; the `session` worker behind an `Env` seam; Win32
+//! adapters (`sys`, `explorer`); egui drawing (`app`, `ui`, `theme`).
+
+// Release builds have no console (the tray app launches this directly).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod changes;
+mod data;
+mod explorer;
+mod format;
+mod session;
+mod sys;
+mod tags;
+mod theme;
+mod ui;
+mod viewmodel;
+
+use std::path::PathBuf;
+use std::sync::mpsc::channel;
+
+use clap::Parser;
+use drivecap_cli::log::{self as drivecap_log, LogLevel};
+use drivecap_cli::paths;
+
+/// Command line.
+#[derive(Parser, Debug)]
+#[command(
+    name = "drivecap-investigate",
+    version,
+    about = "Where did the space go?"
+)]
+struct Args {
+    /// The volume's GUID path, `\\?\Volume{…}\` (default: the first
+    /// supported volume).
+    #[arg(long)]
+    volume: Option<String>,
+    /// Opened from a warning: the crossing's time, Unix seconds.
+    #[arg(long)]
+    from_warning: Option<i64>,
+    /// Log verbosity for %TEMP%\drivecap.log.
+    #[arg(long, value_enum, default_value_t = LogLevel::Info)]
+    log_level: LogLevel,
+    /// Developer builds only: read snapshots from this store instead of
+    /// %ProgramData%\Drivecap\snapshots.
+    #[cfg(feature = "dev")]
+    #[arg(long)]
+    store_root: Option<PathBuf>,
+}
+
+impl Args {
+    /// The store to read, and whether it is a developer's own.
+    fn store_root(&self) -> (PathBuf, bool) {
+        #[cfg(feature = "dev")]
+        if let Some(r) = &self.store_root {
+            return (r.clone(), true);
+        }
+        (paths::snapshot_root(), false)
+    }
+}
+
+/// Segoe UI from the system, so the window reads as Windows text; egui's
+/// own font stays as the fallback for anything Segoe lacks.
+fn install_fonts(ctx: &egui::Context) {
+    let windir =
+        std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let Ok(bytes) = std::fs::read(windir.join("Fonts").join("segoeui.ttf")) else {
+        log::info!("investigate: Segoe UI not found; using egui's font");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "segoe".into(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.insert(0, "segoe".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// The app icon (the tray app's), for the title bar and taskbar.
+const ICO: &[u8] = include_bytes!("../../drivecap-cli/assets/drivecap.ico");
+
+/// The PNG image of the entry `size` px wide in a PNG-compressed `.ico`.
+fn ico_png(ico: &[u8], size: u8) -> Option<&[u8]> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(ico.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(ico.get(o..o + 4)?.try_into().ok()?) as usize);
+    let count = usize::from(u16_at(4)?);
+    (0..count).find_map(|i| {
+        let e = 6 + 16 * i;
+        if *ico.get(e)? != size {
+            return None;
+        }
+        let (len, off) = (u32_at(e + 8)?, u32_at(e + 12)?);
+        ico.get(off..off.checked_add(len)?)
+    })
+}
+
+fn main() {
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            drivecap_log::init(LogLevel::Info);
+            log::warn!("investigate: bad arguments: {e}");
+            // A release build has no console; this reaches a dev's terminal.
+            let _ = e.print();
+            std::process::exit(2);
+        }
+    };
+    drivecap_log::init(args.log_level);
+    log::info!(
+        "investigate: start volume={:?} from_warning={:?}",
+        args.volume,
+        args.from_warning
+    );
+    let (cmd_tx, cmd_rx) = channel();
+    let (msg_tx, msg_rx) = channel();
+    let (root, dev_store) = args.store_root();
+    let from_warning = args.from_warning;
+    let first = args.volume.clone();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Where did the space go? \u{2014} Drivecap")
+            .with_inner_size([1040.0, 720.0])
+            .with_min_inner_size([640.0, 420.0])
+            .with_icon(
+                ico_png(ICO, 64)
+                    .and_then(|png| eframe::icon_data::from_png_bytes(png).ok())
+                    .unwrap_or_default(),
+            ),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "drivecap-investigate",
+        options,
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let worker_cmds = cmd_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("session".into())
+                .spawn(move || {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let env = sys::Win32Env::new(root, dev_store);
+                        let out = |m| {
+                            let _ = msg_tx.send(m);
+                            ctx.request_repaint();
+                        };
+                        session::run(&env, &cmd_rx, &out);
+                    }));
+                    if r.is_err() {
+                        log::error!("investigate: the session worker panicked");
+                    }
+                });
+            if let Err(e) = spawned {
+                log::error!("investigate: cannot start the worker: {e}");
+            }
+            let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some());
+            // Open the asked-for volume, or the first supported one once
+            // the list arrives (the worker handles an unknown id).
+            let volume = first.unwrap_or_default();
+            let _ = worker_cmds.send(session::Cmd::Open {
+                volume,
+                from_warning,
+            });
+            Ok(Box::new(app))
+        }),
+    );
+    if let Err(e) = result {
+        log::error!("investigate: window failed: {e}");
+    }
+    log::info!("investigate: exit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_has_a_64px_png() {
+        let png = ico_png(ICO, 64).expect("64 px entry");
+        assert_eq!(&png[..4], b"\x89PNG");
+        assert_eq!(ico_png(&ICO[..10], 64), None, "truncated");
+    }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "drivecap-investigate"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jamison Wilde"]
+description = "Drivecap investigation window — where did the space go?"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "drivecap-investigate"
+path = "src/main.rs"
+
+[features]
+# Developer-only switches (`--store-root`, to read a store outside
+# %ProgramData%). Off by default; never enabled for the shipped build.
+dev = []
+
+[dependencies]
+drivecap-cli = { path = "../drivecap-cli" }
+drivecap-snap = { path = "../drivecap-snap" }
+clap = { version = "4", features = ["derive"] }
+log = "0.4"
+# Pinned exact: 0.31.1 (2025-03-05). glow renderer, no wgpu.
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+egui = "=0.31.1"
+egui_extras = { version = "=0.31.1", default-features = false }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+# No build.rs: drivecap-cli's winres resources (PerMonitorV2 manifest,
+# icon, version info) reach this exe through the lib's link directives; a
+# second resource file would collide (CVT1100 duplicate VERSION).
+
+# Lint gate: deny warnings and clippy::all at build time. Pedantic is
+# held at `allow` because `warnings = "deny"` in [lints.rust] captures
+# clippy warnings too, which would promote every pedantic finding to
+# a hard error.
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+bare_urls = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+redundant_explicit_links = "deny"

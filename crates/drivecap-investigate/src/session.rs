@@ -1,0 +1,391 @@
+//! The worker thread behind the window: opens a volume per the
+//! [`crate::viewmodel`] plan, asks the helper for snapshots, watches the
+//! store while a refresh runs, and sends the UI what to show. Blocking
+//! work (store reads, Task Scheduler COM, free-space queries) happens
+//! here, never on the UI thread.
+//!
+//! The OS sits behind [`Env`] (ADR-0002): [`crate::sys::Win32Env`] in
+//! production, a mock in the tests.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use drivecap_cli::helper_task::RunStart;
+use drivecap_snap::snapshot::SnapMeta;
+use drivecap_snap::store::SnapStore;
+
+use crate::data::{ViewData, load_view};
+use crate::viewmodel::{
+    HelperState, Note, Open, POLL_MS, Plan, Poll, RefreshWatch, Screen, plan_open, plan_refresh,
+    screen_for, timeout_message,
+};
+
+/// A volume the window can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeChoice {
+    /// Its GUID path.
+    pub id: String,
+    /// Where it is mounted (`C:\`).
+    pub mount: String,
+}
+
+/// The OS, as the worker sees it.
+pub trait Env {
+    /// The snapshot store (read only).
+    fn store(&self) -> &dyn SnapStore;
+    /// The helper's state, from its task's last result.
+    fn helper_state(&self) -> HelperState;
+    /// Write a request for `volume` and start the helper.
+    fn start_helper(&self, volume: &str) -> Result<RunStart, String>;
+    /// The volumes the helper snapshots.
+    fn supported(&self) -> Vec<VolumeChoice>;
+    /// Where an unsupported `volume` is mounted, for its message.
+    fn mount_of(&self, volume: &str) -> String;
+    /// Free bytes on `volume` now.
+    fn live_free(&self, volume: &str) -> Option<u64>;
+    /// Wall clock, Unix seconds.
+    fn now_unix(&self) -> i64;
+    /// The helper's log, named in error states.
+    fn helper_log(&self) -> String;
+}
+
+/// What the UI asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    /// Show `volume`; `from_warning` = the crossing's time.
+    Open {
+        /// GUID path.
+        volume: String,
+        /// `--from-warning`.
+        from_warning: Option<i64>,
+    },
+    /// Take a new snapshot of the open volume.
+    Refresh,
+}
+
+/// What the worker tells the UI.
+#[derive(Debug)]
+pub enum Msg {
+    /// The volume list.
+    Volumes(Vec<VolumeChoice>),
+    /// The volume now open (canonical id) and its mount.
+    Opened(VolumeChoice),
+    /// The helper's problem, if any (shown as a banner).
+    Helper(Option<String>),
+    /// What to show while nothing (new) is loaded.
+    Screen(Screen),
+    /// A loaded snapshot.
+    Loaded(Box<ViewData>),
+}
+
+struct Watch {
+    watch: RefreshWatch,
+    since: Instant,
+    fallback: Option<SnapMeta>,
+}
+
+/// Run until `cmds` disconnects, sending results through `out`.
+pub fn run(env: &dyn Env, cmds: &Receiver<Cmd>, out: &dyn Fn(Msg)) {
+    let volumes = env.supported();
+    out(Msg::Volumes(volumes.clone()));
+    let mut w = Worker {
+        env,
+        out,
+        volumes,
+        open: None,
+        watch: None,
+    };
+    loop {
+        let cmd = if w.watch.is_some() {
+            match cmds.recv_timeout(Duration::from_millis(POLL_MS)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match cmds.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        };
+        match cmd {
+            Some(Cmd::Open {
+                volume,
+                from_warning,
+            }) => w.open(&volume, from_warning),
+            Some(Cmd::Refresh) => w.refresh(),
+            None => w.poll(),
+        }
+    }
+}
+
+struct Worker<'a> {
+    env: &'a dyn Env,
+    out: &'a dyn Fn(Msg),
+    volumes: Vec<VolumeChoice>,
+    open: Option<VolumeChoice>,
+    watch: Option<Watch>,
+}
+
+impl Worker<'_> {
+    fn open(&mut self, volume: &str, from_warning: Option<i64>) {
+        self.watch = None;
+        let known = self
+            .volumes
+            .iter()
+            .find(|v| v.id.eq_ignore_ascii_case(volume))
+            .cloned();
+        let choice = known.clone().unwrap_or_else(|| VolumeChoice {
+            id: volume.to_string(),
+            mount: self.env.mount_of(volume),
+        });
+        log::info!("investigate: open {} ({})", choice.mount, choice.id);
+        (self.out)(Msg::Opened(choice.clone()));
+        self.open = Some(choice.clone());
+        let helper = self.helper();
+        let metas = self.env.store().list(&choice.id);
+        let plan = plan_open(
+            Open {
+                metas: &metas,
+                now_unix: self.env.now_unix(),
+                from_warning,
+                supported: known.is_some(),
+            },
+            &helper,
+        );
+        self.execute(plan, &metas);
+    }
+
+    fn refresh(&mut self) {
+        let Some(open) = self.open.clone() else {
+            return;
+        };
+        if self.watch.is_some() {
+            return;
+        }
+        if !self.volumes.contains(&open) {
+            return;
+        }
+        let helper = self.helper();
+        let metas = self.env.store().list(&open.id);
+        let plan = plan_refresh(&metas, self.env.now_unix(), &helper);
+        self.execute(plan, &metas);
+    }
+
+    /// The helper's state, also sent to the UI's banner.
+    fn helper(&self) -> HelperState {
+        let h = self.env.helper_state();
+        (self.out)(Msg::Helper(h.problem()));
+        h
+    }
+
+    fn execute(&mut self, plan: Plan, metas: &[SnapMeta]) {
+        let Some(open) = self.open.clone() else {
+            return;
+        };
+        (self.out)(Msg::Screen(screen_for(&plan, &open.mount)));
+        match plan {
+            Plan::Show { meta, note } => self.load(&meta, note),
+            Plan::Refresh { start, fallback } => {
+                if start && let Err(e) = self.env.start_helper(&open.id) {
+                    log::warn!("investigate: refresh of {} failed: {e}", open.mount);
+                    self.fail(e, fallback);
+                    return;
+                }
+                self.watch = Some(Watch {
+                    watch: RefreshWatch::new(metas),
+                    since: Instant::now(),
+                    fallback,
+                });
+            }
+            Plan::Unsupported | Plan::HelperUnavailable(_) => {}
+        }
+    }
+
+    fn poll(&mut self) {
+        let (Some(open), Some(w)) = (self.open.clone(), self.watch.as_ref()) else {
+            return;
+        };
+        let metas = self.env.store().list(&open.id);
+        let elapsed = u64::try_from(w.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match w.watch.poll(&metas, elapsed) {
+            Poll::Waiting => {}
+            Poll::Arrived(meta) => {
+                self.watch = None;
+                log::info!("investigate: new snapshot of {} arrived", open.mount);
+                self.load(&meta, None);
+            }
+            Poll::TimedOut => {
+                let fallback = self.watch.take().and_then(|w| w.fallback);
+                log::warn!("investigate: refresh of {} timed out", open.mount);
+                self.fail(timeout_message(), fallback);
+            }
+        }
+    }
+
+    /// A refresh failed: show the fallback, labelled, or the error.
+    fn fail(&mut self, message: String, fallback: Option<SnapMeta>) {
+        match fallback {
+            Some(meta) => self.load(&meta, Some(Note::RefreshFailed { message })),
+            None => (self.out)(Msg::Screen(Screen::Failed {
+                message,
+                log: self.env.helper_log(),
+            })),
+        }
+    }
+
+    fn load(&mut self, meta: &SnapMeta, note: Option<Note>) {
+        let live = self.env.live_free(&meta.volume_id);
+        match load_view(self.env.store(), meta, live, note) {
+            Ok(v) => (self.out)(Msg::Loaded(Box::new(v))),
+            Err(e) => {
+                log::warn!("investigate: snapshot {} unreadable: {e}", meta.taken_unix);
+                (self.out)(Msg::Screen(Screen::Failed {
+                    message: format!("cannot read the snapshot ({e})"),
+                    log: self.env.helper_log(),
+                }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::testdata::{VOL, snap};
+    use drivecap_snap::snapshot::Reason;
+    use drivecap_snap::store::test_mocks::MemStore;
+    use std::cell::RefCell;
+    use std::sync::mpsc::channel;
+
+    const NOW: i64 = 1_800_000_000;
+
+    struct MockEnv {
+        store: MemStore,
+        helper: HelperState,
+        start: Result<RunStart, String>,
+        starts: RefCell<usize>,
+    }
+
+    impl MockEnv {
+        fn new() -> Self {
+            MockEnv {
+                store: MemStore::new(),
+                helper: HelperState::Ready,
+                start: Ok(RunStart::Started { last_result: 0 }),
+                starts: RefCell::new(0),
+            }
+        }
+    }
+
+    impl Env for MockEnv {
+        fn store(&self) -> &dyn SnapStore {
+            &self.store
+        }
+        fn helper_state(&self) -> HelperState {
+            self.helper.clone()
+        }
+        fn start_helper(&self, _: &str) -> Result<RunStart, String> {
+            *self.starts.borrow_mut() += 1;
+            self.start.clone()
+        }
+        fn supported(&self) -> Vec<VolumeChoice> {
+            vec![VolumeChoice {
+                id: VOL.into(),
+                mount: r"C:\".into(),
+            }]
+        }
+        fn mount_of(&self, _: &str) -> String {
+            r"E:\".into()
+        }
+        fn live_free(&self, _: &str) -> Option<u64> {
+            Some(800)
+        }
+        fn now_unix(&self) -> i64 {
+            NOW
+        }
+        fn helper_log(&self) -> String {
+            r"C:\ProgramData\Drivecap\helper.log".into()
+        }
+    }
+
+    /// Run `cmds` to completion; the messages sent.
+    fn drive(env: &MockEnv, cmds: Vec<Cmd>) -> Vec<Msg> {
+        let (tx, rx) = channel();
+        for c in cmds {
+            tx.send(c).unwrap();
+        }
+        drop(tx);
+        let got = RefCell::new(Vec::new());
+        run(env, &rx, &|m| got.borrow_mut().push(m));
+        got.into_inner()
+    }
+
+    fn open_cmd(volume: &str) -> Cmd {
+        Cmd::Open {
+            volume: volume.into(),
+            from_warning: None,
+        }
+    }
+
+    #[test]
+    fn opening_a_fresh_snapshot_loads_it_without_the_helper() {
+        let env = MockEnv::new();
+        let s = snap(NOW - 60, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        let msgs = drive(&env, vec![open_cmd(&VOL.to_uppercase())]);
+        assert_eq!(*env.starts.borrow(), 0);
+        let loaded = msgs.iter().find_map(|m| match m {
+            Msg::Loaded(v) => Some(v),
+            _ => None,
+        });
+        assert_eq!(loaded.map(|v| v.live_free), Some(Some(800)));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::Opened(v) if v.id == VOL)),
+            "canonical id"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_falls_back_to_the_stale_snapshot() {
+        let mut env = MockEnv::new();
+        env.start = Err("requests folder missing".into());
+        let s = snap(NOW - 7_200, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        let msgs = drive(&env, vec![open_cmd(VOL)]);
+        assert_eq!(*env.starts.borrow(), 1);
+        let note = msgs.iter().find_map(|m| match m {
+            Msg::Loaded(v) => v.note.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            note,
+            Some(Note::RefreshFailed {
+                message: "requests folder missing".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_unknown_volume_is_unsupported_and_never_sent_to_the_helper() {
+        let env = MockEnv::new();
+        let msgs = drive(&env, vec![open_cmd(r"\\?\Volume{0000}\"), Cmd::Refresh]);
+        assert_eq!(*env.starts.borrow(), 0);
+        assert!(msgs.iter().any(
+            |m| matches!(m, Msg::Screen(Screen::Unsupported(t)) if t.starts_with("E: is not supported"))
+        ));
+    }
+
+    #[test]
+    fn an_empty_store_with_no_helper_says_so() {
+        let mut env = MockEnv::new();
+        env.helper = HelperState::Unavailable("helper task not installed".into());
+        let msgs = drive(&env, vec![open_cmd(VOL)]);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::Screen(Screen::HelperUnavailable(_))))
+        );
+        assert!(msgs.iter().any(|m| matches!(m, Msg::Helper(Some(_)))));
+    }
+}
