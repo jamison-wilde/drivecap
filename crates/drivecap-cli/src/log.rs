@@ -11,7 +11,7 @@
 //! The SYSTEM helper is different ([`LogMode::Helper`], [`init_helper`]):
 //! it writes only through a pre-opened handle to
 //! `%ProgramData%\Drivecap\helper.log` in the verified store, truncates in
-//! place instead of renaming, and never touches `%TEMP%` (ADR-0004).
+//! place instead of renaming, and never touches `%TEMP%` (ADR-0005).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub enum LogMode {
     /// Elevated snapshot helper: `%ProgramData%\Drivecap\helper.log`,
     /// inside the protected store directory. Never the temp directory: a
     /// SYSTEM process's temp is typically `C:\Windows\Temp`, where users
-    /// can pre-create or link files (ADR-0004).
+    /// can pre-create or link files (ADR-0005).
     Helper,
 }
 
@@ -115,7 +115,7 @@ static HELPER_SINK: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
     std::sync::OnceLock::new();
 
 /// Helper-mode logging ([`LogMode::Helper`]): write only to `file`, an
-/// already-opened, verified handle (`helper_store::open_no_follow_append`
+/// already-opened, verified handle (`helper_store::open_store_append`
 /// on [`log_path_for`]`(Helper, …)`). `None` (store refused) disables
 /// logging rather than falling back to `%TEMP%`.
 pub fn init_helper(level: LogLevel, file: Option<std::fs::File>) {

@@ -1,0 +1,60 @@
+# ADR-0005: The snapshot helper's trust boundary
+
+**Status:** Accepted (since 2026-11-17). Companion to ADR-0004.
+**Context tag:** privilege, filesystem
+
+## Context
+
+The helper runs as SYSTEM (ADR-0004) and reads and writes under `%ProgramData%\Drivecap\`. `%ProgramData%` lets standard users create folders, so any user can try to:
+- squat the tree before install, or after an uninstall
+- plant files or links in it
+- race the helper
+
+Everything the helper finds there is treated as hostile until it is checked on an open handle.
+
+## Decision
+
+- **Store tree (`Drivecap\`, `snapshots\`, `requests\`).**
+  - The helper creates `Drivecap\` only as `O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`helper_store::STORE_DIR_SDDL`).
+  - At every start it refuses a store directory that is a reparse point, not owned by SY or BA, or holding any write-like right for another SID, including inherit-only ACEs, which would hand children to that SID (`verify_store_dir`, `STORE_POLICY`).
+  - **`%ProgramData%` is verified too** (`PARENT_POLICY`): it must not be a junction, and no non-admin may delete-child, delete, change the DACL or take ownership. Users may add folders there; that is the squatting case covered above.
+  - This makes opening store files by path safe: nobody but an admin can swap the checked directory. Handle-relative opens (`NtCreateFile` + `RootDirectory`) would remove the dependency, but would add an NT-native FFI surface the check makes unnecessary; revisit if the parent check ever has to loosen.
+- **Store files** (the log, `owner.json`, snapshots; everything except request files) open no-follow (`FILE_FLAG_OPEN_REPARSE_POINT`). On that handle they must be a plain file with link count 1, owned by SY or BA, with no write-like right for anyone else (`open_store_append`).
+  - A squatter's pre-planted file keeps its own owner and explicit ACEs under a reset parent, so the per-file check is required.
+  - Truncate in place; never rename (a SYSTEM rename is a move primitive).
+- **Installer (Task 11):**
+  - Before use, delete any pre-existing `%ProgramData%\Drivecap\` tree without following links (no traversal into junctions; links are deleted as links), then recreate it with the SDDLs above. Alternatively, recursively reset the owner and DACL of every child.
+  - Repair and reinstall do the same, which is how a squatted store is fixed.
+- **Requests:**
+  - Read and delete by one handle: open with `FILE_FLAG_OPEN_REPARSE_POINT` and no write or delete share.
+  - Reject a reparse point, a directory, link count ≠ 1, or > 4 KB.
+  - Read and validate from that handle (known NTFS volume GUIDs, ≤ 32 volumes, no unknown fields), then delete through it (`FileDispositionInfo`). File names are only an ordering hint.
+  - The user owns the files it creates, so validate-then-reopen would be a time-of-check/time-of-use race.
+- **`requests\` SDDL:** `O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100002;;;<owner>)`. The owner gets add-file and synchronize, with no inheritance. `requests\` needs its own check with an explicit allowed mask per SID (as in the script's `Assert-Sd`): `STORE_POLICY` would reject the owner's expected add-file right.
+- **Invariant:** the helper deletes only request files it has validated by handle, and its own `snapshots\` entries (by handle, reparse-checked). Drivecap never deletes user files.
+- **Read access:** `snapshots\` adds the owner's `FR` (inheritable). The root, `owner.json` and `helper.log` stay admin-only. Logs never name other users' paths.
+- **Logging:** never `%TEMP%` (as SYSTEM that is the user-writable `C:\Windows\Temp`). Only `helper.log` via `open_store_append` (`log::LogMode::Helper`).
+- **Refusal:** if a check fails, the helper writes nothing and exits `HELPER_EXIT_STORE_REFUSED` = `0x44430001`. Task 7 reads the task's `LastTaskResult` and maps that value to "snapshot store is insecure: repair the install", rate-limited.
+
+## Notes for Task 6
+
+- Single instance via a `Global\` mutex: `IgnoreNew` does not bind `RunEx(TASK_RUN_IGNORE_CONSTRAINTS)`.
+- Per-volume minimum interval.
+- Atomic writes: temp name, then rename by handle.
+- Tolerate `Stop` or a kill; never rely on task conditions.
+
+## Task 11 live checks (unelevated, as the owner)
+
+- `-VerifyOnly` passes.
+- Updating the task (`RegisterTaskDefinition` with `TASK_UPDATE`, or `SetSecurityDescriptor`) fails with access denied.
+- In `requests\`, the owner can create a file and write to it. This relies on NTFS granting the creator its requested access despite the SY/BA-only inherited DACL, and is unverified.
+- In `requests\`, the owner cannot list, delete, or create subfolders.
+- A pre-squatted `Drivecap\` with a user-owned `helper.log` is gone after install.
+
+## Consequences
+
+- A user can deny service by squatting `Drivecap\` while it is absent. The helper refuses, the tray says "repair", and a repair reinstall fixes it. This is acceptable under the single-user model.
+
+## References
+
+- `crates/drivecap-cli/src/helper_store.rs`, `log.rs`, `paths.rs`.

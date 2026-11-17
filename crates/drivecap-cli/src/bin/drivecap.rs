@@ -42,9 +42,6 @@ use drivecap_cli::volumes::{self, VolumeSource, Win32Volumes};
 /// Named mutex guarding the single running instance.
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\Drivecap-SingleInstance-v1";
 
-/// Helper exit code when the ProgramData store fails its trust check.
-const HELPER_EXIT_STORE_REFUSED: i32 = 3;
-
 // ── CLI definition ────────────────────────────────────────────────────────────
 
 #[derive(Parser)]
@@ -121,7 +118,7 @@ fn run(level: LogLevel) {
 /// Elevated helper entry. Runs as SYSTEM under the scheduled task, so it
 /// never logs to `%TEMP%` (a SYSTEM temp is user-writable): only to
 /// `%ProgramData%\Drivecap\helper.log` inside the verified store, or not
-/// at all when the store is refused (ADR-0004). Takes no arguments in
+/// at all when the store is refused (ADR-0005). Takes no arguments in
 /// release builds; clap rejects any extra argv. Snapshotting arrives with
 /// the snapshot crate; for now only the debug-only `--proof` does
 /// anything.
@@ -133,7 +130,7 @@ fn helper(level: LogLevel, proof: bool) {
         // Store refused (squatted, wrong owner/DACL, junction): no safe
         // place to log, so the exit code (the task's Last Run Result) is
         // the only signal.
-        std::process::exit(HELPER_EXIT_STORE_REFUSED);
+        std::process::exit(helper_store::HELPER_EXIT_STORE_REFUSED);
     }
     #[cfg(debug_assertions)]
     if proof {

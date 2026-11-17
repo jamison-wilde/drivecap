@@ -12,6 +12,7 @@ drivecap. Each ADR answers a single question of the form "why is this
 | 0002 | [Trait seams via Box<dyn Trait>](ADR-0002-trait-seams-via-box-dyn.md)    | Accepted | Why Win32 surfaces are abstracted behind dyn-trait seams, not generics. |
 | 0003 | [MSI per-user install with Run key](ADR-0003-msi-per-user-install.md)    | Superseded by ADR-0004 | Why drivecap shipped as a per-user MSI with `HKCU\…\Run` instead of per-machine. |
 | 0004 | [Per-machine install + snapshot helper](ADR-0004-per-machine-install-and-snapshot-helper.md) | Accepted | Why a per-machine MSI and an on-demand SYSTEM scheduled task replace the per-user install. |
+| 0005 | [Snapshot helper trust boundary](ADR-0005-helper-trust-boundary.md) | Accepted | Why the SYSTEM helper checks owner, DACL, links and reparse points on every handle under `%ProgramData%\Drivecap\`. |
 
 ## Status values
 

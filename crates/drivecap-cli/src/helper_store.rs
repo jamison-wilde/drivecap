@@ -1,5 +1,5 @@
-//! The helper's protected directory, `%ProgramData%\Drivecap\` (ADR-0004
-//! "Trust boundary"), and no-follow file opens inside it.
+//! The helper's protected directory, `%ProgramData%\Drivecap\` (ADR-0005)
+//! and no-follow file opens inside it.
 //!
 //! `%ProgramData%` lets standard users create subfolders, so a user could
 //! squat `Drivecap\` before install, or plant links in it. The SYSTEM
@@ -74,28 +74,86 @@ pub struct AceInfo {
     pub sid: String,
 }
 
-/// Accept the store directory only when its owner is SYSTEM or
-/// Administrators and no other SID holds a write-like right on it.
-/// Deny and inherit-only ACEs do not grant access to the directory itself
-/// and are skipped; any other allow-type ACE (object or callback ACEs) is
+/// NT SERVICE\TrustedInstaller (owns system folders).
+pub const SID_TRUSTED_INSTALLER: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+/// Exit code of `drivecap helper` when the store (or `%ProgramData%`) fails
+/// its trust check: "DC" + 0001, above 0xFFFF so Task Scheduler's
+/// `LastTaskResult` is not mistaken for a Win32 error. The tray (Task 7)
+/// maps it to "snapshot store is insecure: repair the install".
+pub const HELPER_EXIT_STORE_REFUSED: i32 = 0x4443_0001;
+const _: () = assert!(HELPER_EXIT_STORE_REFUSED > 0xFFFF);
+
+/// Rights that let a holder replace or re-permission a directory's
+/// children without being able to write the directory's own data:
+/// checked on `%ProgramData%`, where users may legitimately add folders.
+pub const REPLACE_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x0200_0000 // MAXIMUM_ALLOWED
+    | 0x1000_0000; // GENERIC_ALL
+
+/// Which owners and rights an object's security descriptor may carry.
+#[derive(Debug)]
+pub struct AclPolicy {
+    /// SIDs that may own the object and hold any right.
+    pub trusted: &'static [&'static str],
+    /// Rights no other SID may hold.
+    pub forbidden: u32,
+    /// Whether inherit-only allow ACEs count (they grant rights on
+    /// children created later, not on the object itself).
+    pub inherit_only_counts: bool,
+}
+
+/// Store directories and files: SYSTEM/Administrators-owned, nobody else
+/// may write, including through ACEs that children will inherit.
+/// `requests\` needs its own policy (Task 6): the owner's add-file right
+/// there is expected.
+pub const STORE_POLICY: AclPolicy = AclPolicy {
+    trusted: &[SID_SYSTEM, SID_ADMINS],
+    forbidden: WRITE_LIKE_RIGHTS,
+    inherit_only_counts: true,
+};
+
+/// `%ProgramData%` itself: users may add folders (that is how squatting
+/// happens, handled by [`STORE_POLICY`]), but nobody else may delete,
+/// rename or re-permission what is in it.
+pub const PARENT_POLICY: AclPolicy = AclPolicy {
+    trusted: &[SID_SYSTEM, SID_ADMINS, SID_TRUSTED_INSTALLER],
+    forbidden: REPLACE_RIGHTS,
+    inherit_only_counts: false,
+};
+
+/// Accept an object only when its owner is in `policy.trusted` and no
+/// other SID holds a `policy.forbidden` right. Deny ACEs are skipped; any
+/// allow-type ACE other than the plain one (object or callback ACEs) is
 /// rejected rather than parsed.
-pub fn check_store_acl(owner: &str, aces: &[AceInfo]) -> Result<(), String> {
-    let trusted = |sid: &str| sid == SID_SYSTEM || sid == SID_ADMINS;
+pub fn check_acl(owner: &str, aces: &[AceInfo], policy: &AclPolicy) -> Result<(), String> {
+    let trusted = |sid: &str| policy.trusted.contains(&sid);
     if !trusted(owner) {
         return Err(format!("owner {owner} is not SYSTEM or Administrators"));
     }
     for a in aces {
-        if a.flags & INHERIT_ONLY_ACE != 0 || a.ace_type == ACCESS_DENIED_ACE_TYPE {
+        if a.ace_type == ACCESS_DENIED_ACE_TYPE
+            || (a.flags & INHERIT_ONLY_ACE != 0 && !policy.inherit_only_counts)
+        {
             continue;
         }
         if a.ace_type != ACCESS_ALLOWED_ACE_TYPE {
             return Err(format!("unexpected ACE type {}", a.ace_type));
         }
-        if !trusted(&a.sid) && a.mask & WRITE_LIKE_RIGHTS != 0 {
+        if !trusted(&a.sid) && a.mask & policy.forbidden != 0 {
             return Err(format!("{} may write (mask {:#x})", a.sid, a.mask));
         }
     }
     Ok(())
+}
+
+/// [`check_acl`] with [`STORE_POLICY`].
+pub fn check_store_acl(owner: &str, aces: &[AceInfo]) -> Result<(), String> {
+    check_acl(owner, aces, &STORE_POLICY)
 }
 
 /// Accept a file handle only when it is a plain file: not a reparse point,
@@ -144,9 +202,30 @@ pub fn ensure_store_dir(dir: &Path) -> DrivecapResult<()> {
     verify_store_dir(dir)
 }
 
-/// Refuse `dir` unless it is a real directory (not a junction) whose
-/// owner and DACL pass [`check_store_acl`].
+/// Refuse `dir` unless its parent passes [`verify_parent_dir`] and `dir`
+/// is a real directory (not a junction) whose owner and DACL pass
+/// [`check_store_acl`].
+///
+/// Store files are then opened by path (not relative to this handle):
+/// that is safe only while nobody but SYSTEM/Administrators can delete,
+/// rename or re-permission `dir` (checked here) or its entry in the
+/// parent (checked by [`verify_parent_dir`]), so the checked directory is
+/// the one the path resolves to.
 pub fn verify_store_dir(dir: &Path) -> DrivecapResult<()> {
+    if let Some(parent) = dir.parent() {
+        verify_parent_dir(parent)?;
+    }
+    verify_dir(dir, &STORE_POLICY)
+}
+
+/// Refuse the store's parent (`%ProgramData%`) when it is a junction or
+/// lets a non-admin delete, rename or re-permission its children
+/// ([`PARENT_POLICY`]).
+pub fn verify_parent_dir(dir: &Path) -> DrivecapResult<()> {
+    verify_dir(dir, &PARENT_POLICY)
+}
+
+fn verify_dir(dir: &Path, policy: &AclPolicy) -> DrivecapResult<()> {
     let refuse = |m: String| DrivecapError::Config(format!("store {}: {m}", dir.display()));
     let h = OwnedHandle::open(
         dir,
@@ -163,25 +242,38 @@ pub fn verify_store_dir(dir: &Path) -> DrivecapResult<()> {
         return Err(refuse("is not a directory".into()));
     }
     let (owner, aces) = owner_and_dacl(h.0)?;
-    check_store_acl(&owner, &aces).map_err(refuse)
+    check_acl(&owner, &aces, policy).map_err(refuse)
 }
 
-/// Open (creating if absent) `path` for appending without following a
-/// reparse point, and refuse it unless [`check_file_identity`] passes on
-/// the opened handle. A file over `max_bytes` is truncated in place
-/// (never renamed: a rename as SYSTEM is a move primitive).
-pub fn open_no_follow_append(path: &Path, max_bytes: u64) -> DrivecapResult<File> {
+/// Open (creating if absent) a store file for appending without following
+/// a reparse point, and refuse it unless, on the opened handle,
+/// [`check_file_identity`] passes and its owner and DACL pass
+/// [`check_store_acl`] (a squatter's pre-planted file keeps its own owner
+/// and explicit ACEs even under a reset parent). A file over `max_bytes`
+/// is truncated in place (never renamed: a rename as SYSTEM is a move
+/// primitive). Not for request files, which the owner creates (Task 6).
+pub fn open_store_append(path: &Path, max_bytes: u64) -> DrivecapResult<File> {
+    open_append(path, max_bytes, Some(&STORE_POLICY))
+}
+
+/// [`open_store_append`]'s mechanics; `policy: None` skips only the
+/// owner/DACL check (tests on user-owned temp files).
+fn open_append(path: &Path, max_bytes: u64, policy: Option<&AclPolicy>) -> DrivecapResult<File> {
     use std::io::{Seek as _, SeekFrom};
+    let refuse = |m: String| DrivecapError::Config(format!("{}: {m}", path.display()));
     let h = OwnedHandle::open(
         path,
-        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
         FILE_SHARE_READ,
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
     let info = h.info()?;
-    check_file_identity(info.dwFileAttributes, info.nNumberOfLinks)
-        .map_err(|m| DrivecapError::Config(format!("{}: {m}", path.display())))?;
+    check_file_identity(info.dwFileAttributes, info.nNumberOfLinks).map_err(refuse)?;
+    if let Some(policy) = policy {
+        let (owner, aces) = owner_and_dacl(h.0)?;
+        check_acl(&owner, &aces, policy).map_err(refuse)?;
+    }
     // SAFETY: ownership of the valid handle moves into the File, which
     // closes it; `into_raw` stops OwnedHandle from closing it too.
     let mut f = unsafe { File::from_raw_handle(h.into_raw().0) };
@@ -199,7 +291,7 @@ pub fn open_no_follow_append(path: &Path, max_bytes: u64) -> DrivecapResult<File
 /// around (the caller then runs without a log).
 pub fn open_helper_log() -> DrivecapResult<File> {
     ensure_store_dir(&crate::paths::program_data_dir())?;
-    open_no_follow_append(&crate::paths::helper_log_path(), crate::log::MAX_LOG_BYTES)
+    open_store_append(&crate::paths::helper_log_path(), crate::log::MAX_LOG_BYTES)
 }
 
 /// `S-1-…` string for a SID.
@@ -343,6 +435,10 @@ impl Drop for OwnedHandle {
 mod tests {
     use super::*;
 
+    fn open_unchecked(path: &Path, max_bytes: u64) -> DrivecapResult<File> {
+        open_append(path, max_bytes, None)
+    }
+
     fn ace(ty: u8, flags: u8, mask: u32, sid: &str) -> AceInfo {
         AceInfo {
             ace_type: ty,
@@ -396,13 +492,67 @@ mod tests {
     }
 
     #[test]
-    fn inherit_only_and_deny_aces_are_skipped() {
+    fn deny_aces_and_inherit_only_reads_are_skipped() {
         let aces = [
             ace(0, 0, FA, SID_SYSTEM),
-            ace(0, INHERIT_ONLY_ACE | 0x3, FA, "S-1-3-0"),
+            ace(0, INHERIT_ONLY_ACE | 0x3, FR, USER),
             ace(1, 0, FA, "S-1-1-0"),
         ];
         assert_eq!(check_store_acl(SID_SYSTEM, &aces), Ok(()));
+    }
+
+    #[test]
+    fn inherit_only_write_for_another_sid_fails_the_store_check() {
+        // (A;OICIIO;FA;;;AU) grants users every child created later.
+        let aces = [
+            ace(0, 0, FA, SID_SYSTEM),
+            ace(0, INHERIT_ONLY_ACE | 0x3, FA, "S-1-5-11"),
+        ];
+        assert!(check_store_acl(SID_SYSTEM, &aces).is_err());
+    }
+
+    #[test]
+    fn parent_policy_allows_users_to_add_but_not_replace() {
+        // %ProgramData%: BU may add files/folders and write EA/attributes
+        // (0x116); CREATOR OWNER's inherit-only GA applies to children.
+        let ok = [
+            ace(0, 0x3, FA, SID_SYSTEM),
+            ace(0, 0x2, 0x116, "S-1-5-32-545"),
+            ace(0, 0x3 | INHERIT_ONLY_ACE, 0x1000_0000, "S-1-3-0"),
+        ];
+        assert_eq!(check_acl(SID_SYSTEM, &ok, &PARENT_POLICY), Ok(()));
+        for bit in [0x40, 0x1_0000, 0x4_0000, 0x8_0000, 0x1000_0000] {
+            let bad = [ace(0, 0x3, FA, SID_SYSTEM), ace(0, 0, bit, "S-1-5-32-545")];
+            assert!(
+                check_acl(SID_SYSTEM, &bad, &PARENT_POLICY).is_err(),
+                "bit {bit:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_program_data_passes_the_parent_check() {
+        verify_parent_dir(&crate::paths::program_data_root()).unwrap();
+    }
+
+    #[test]
+    fn user_owned_file_is_refused_as_a_store_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("helper.log");
+        std::fs::write(&p, b"planted").unwrap();
+        let err = open_store_append(&p, 1024).unwrap_err().to_string();
+        assert!(
+            err.contains("is not SYSTEM or Administrators"),
+            "got: {err}"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), b"planted");
+    }
+
+    #[test]
+    fn store_refused_exit_code_is_distinctive() {
+        // Above 0xFFFF so Task Scheduler cannot render it as a Win32 error
+        // (also enforced at compile time next to the constant).
+        assert_eq!(HELPER_EXIT_STORE_REFUSED, 0x4443_0001);
     }
 
     #[test]
@@ -442,7 +592,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("helper.log");
         std::fs::write(&p, b"a").unwrap();
-        let mut f = open_no_follow_append(&p, 1024).unwrap();
+        let mut f = open_unchecked(&p, 1024).unwrap();
         f.write_all(b"b").unwrap();
         drop(f);
         assert_eq!(std::fs::read(&p).unwrap(), b"ab");
@@ -453,7 +603,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("helper.log");
         std::fs::write(&p, vec![b'x'; 11]).unwrap();
-        drop(open_no_follow_append(&p, 10).unwrap());
+        drop(open_unchecked(&p, 10).unwrap());
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
         assert!(!dir.path().join("helper.log.1").exists());
     }
@@ -465,13 +615,13 @@ mod tests {
         std::fs::write(&target, b"keep").unwrap();
         let link = dir.path().join("helper.log");
         std::fs::hard_link(&target, &link).unwrap();
-        assert!(open_no_follow_append(&link, 1).is_err());
+        assert!(open_unchecked(&link, 1).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
     }
 
     #[test]
     fn directory_is_refused_as_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(open_no_follow_append(dir.path(), 1024).is_err());
+        assert!(open_unchecked(dir.path(), 1024).is_err());
     }
 }

@@ -12,7 +12,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::error::{DrivecapError, DrivecapResult};
-use crate::helper_store::{ensure_store_dir, open_no_follow_append, sid_string};
+use crate::helper_store::{ensure_store_dir, open_store_append, sid_string};
 use crate::paths;
 
 /// Well-known SID of the LocalSystem account.
@@ -39,7 +39,7 @@ pub fn write_proof() -> DrivecapResult<PathBuf> {
     let (sid, elevated) = token_identity()?;
     let path = proof_path();
     ensure_store_dir(&paths::program_data_dir())?;
-    let mut f = open_no_follow_append(&path, 0)?;
+    let mut f = open_store_append(&path, 0)?;
     f.write_all(proof_text(&sid, elevated).as_bytes())
         .map_err(|e| DrivecapError::io(&path, e))?;
     Ok(path)

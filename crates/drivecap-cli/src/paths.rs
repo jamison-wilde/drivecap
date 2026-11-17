@@ -9,7 +9,7 @@
 //! The log is the one exception: it lives at `%TEMP%\drivecap.log`
 //! (see [`crate::log`]). The elevated helper's store,
 //! `%ProgramData%\Drivecap\` ([`program_data_dir`]), is machine state
-//! owned by SYSTEM (ADR-0004), not user state.
+//! owned by SYSTEM (ADR-0004, ADR-0005), not user state.
 
 use std::path::PathBuf;
 
@@ -38,7 +38,7 @@ pub fn program_data_root() -> PathBuf {
 }
 
 /// `%ProgramData%\Drivecap\` — the elevated helper's protected store
-/// (ADR-0004). Only the helper and the installer create it.
+/// (ADR-0005). Only the helper and the installer create it.
 pub fn program_data_dir() -> PathBuf {
     program_data_root().join("Drivecap")
 }

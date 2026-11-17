@@ -39,9 +39,14 @@
     Register even though the exe location is user-writable (dev only).
 
 .PARAMETER VerifyOnly
-    Elevation not needed; changes nothing. Checks the registered task's
-    effective security descriptors and its exe location, and exits 1 on
-    any problem. Exits 2 when no task is registered.
+    Elevation not needed; changes nothing. Checks:
+    - the registered task's effective security descriptors
+    - that it has exactly one Exec action
+    - that Command, Arguments and WorkingDirectory contain no $(ArgN)
+      placeholder
+    - that Arguments is exactly -Arguments (default: helper)
+    - the exe location
+    Exits 1 on any problem, 2 when no task is registered.
 
 .PARAMETER Unregister
     Remove the task, the \Drivecap folder if it is then empty, and the
@@ -176,10 +181,27 @@ function Show-Writers([string]$exePath, $writers) {
     Write-Host ''
 }
 
-function Assert-NoArgPlaceholders([string]$args_) {
-    if ($args_ -match '\$\(\s*Arg\d+\s*\)') {
-        throw "Arguments '$args_' contain a `$(ArgN) placeholder; callers of Run could inject arguments into SYSTEM."
+function Assert-NoArgPlaceholders([string]$value, [string]$field = 'Arguments') {
+    if ($value -match '\$\(\s*Arg\d+\s*\)') {
+        throw "$field '$value' contains a `$(ArgN) placeholder; callers of Run could inject arguments into SYSTEM."
     }
+}
+
+# Exactly one Exec action, no placeholders anywhere in it, and Arguments
+# exactly as expected. Returns the Exec node.
+function Assert-Action([string]$taskXml, [string]$expectedArgs) {
+    $actions = @(([xml]$taskXml).Task.Actions.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+    if ($actions.Count -ne 1 -or $actions[0].LocalName -ne 'Exec') {
+        throw "expected exactly one Exec action, found: $(($actions | ForEach-Object LocalName) -join ', ')"
+    }
+    $exec = $actions[0]
+    foreach ($field in 'Command', 'Arguments', 'WorkingDirectory') {
+        Assert-NoArgPlaceholders ([string]$exec.$field) $field
+    }
+    if ([string]$exec.Arguments -cne $expectedArgs) {
+        throw "Arguments are '$($exec.Arguments)'; expected exactly '$expectedArgs'"
+    }
+    $exec
 }
 
 try {
@@ -191,9 +213,8 @@ try {
         catch { if (Test-NotFound $_) { Write-Host "$TaskFolder\$TaskName is not registered"; exit 2 } else { throw } }
         Assert-Sd 'Folder' $folder.GetSecurityDescriptor($OWNER_AND_DACL) $FolderAllowedMask
         Assert-Sd 'Task' $task.GetSecurityDescriptor($OWNER_AND_DACL) $TaskAllowedMask
-        $exec = ([xml]$task.Xml).Task.Actions.Exec
-        $cmd = $exec.Command.Trim('"')
-        Assert-NoArgPlaceholders ([string]$exec.Arguments)
+        $exec = Assert-Action $task.Xml $Arguments
+        $cmd = ([string]$exec.Command).Trim('"')
         $writers = @(Get-ExeLocationWriters $cmd)
         if ($writers.Count -gt 0) { Show-Writers $cmd $writers; throw 'exe location is user-writable' }
         Write-Host "Action OK: `"$cmd`" $($exec.Arguments)"
