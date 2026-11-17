@@ -52,6 +52,12 @@ pub fn helper_log() -> PathBuf {
     )
 }
 
+/// `%ProgramData%\Drivecap\helper.lock` — the helper's run lock
+/// (ADR-0005): held, unshared, while a helper runs.
+pub fn helper_lock() -> PathBuf {
+    program_data_dir().join(crate::helper_store::RUN_LOCK_FILE)
+}
+
 /// `%ProgramData%\Drivecap\snapshots\` — snapshot files, one folder per
 /// volume.
 pub fn snapshot_root() -> PathBuf {

@@ -241,6 +241,88 @@ fn remove_stale(path: &Path) -> DrivecapResult<()> {
     }
 }
 
+/// The helper's run lock in the store root (`helper.lock`).
+pub const RUN_LOCK_FILE: &str = "helper.lock";
+
+/// `helper.lock`: owned by SYSTEM or Administrators, and nobody else may
+/// hold any right on it. Unlike other store files a read ACE is refused
+/// too: whoever can open the file for reading can hold it unshared and
+/// stop every run (review I-1). Files the helper creates in the store root
+/// inherit its admin-only DACL, so this holds for every lock it creates.
+pub const LOCK_POLICY: AclPolicy = AclPolicy {
+    trusted: STORE_POLICY.trusted,
+    forbidden: u32::MAX,
+    inherit_only_counts: true,
+};
+
+/// Outcome of [`take_run_lock`].
+#[derive(Debug)]
+pub enum RunLock {
+    /// This process holds the lock; keep the handle open for the run.
+    Held(std::os::windows::io::OwnedHandle),
+    /// Another handle has the file open (another helper running: only
+    /// SYSTEM and Administrators can open it).
+    Busy,
+    /// The lock could not be taken for any other reason (a missing or
+    /// refused store root, a link or directory under the name, an
+    /// untrusted owner or DACL): persistent until a repair recreates it.
+    Unavailable(DrivecapError),
+}
+
+/// Take the helper's run lock at `path` (`%ProgramData%\Drivecap\helper.lock`,
+/// in a store root the caller has verified): opened (created if absent)
+/// for reading with **no sharing**, without following a reparse point,
+/// then checked on that handle to be a plain single-link file passing
+/// [`LOCK_POLICY`]. Exclusion comes from an object only administrators
+/// can create or open, unlike a `Global\` name any account can squat.
+pub fn take_run_lock(path: &Path) -> RunLock {
+    take_lock(path, Some(&LOCK_POLICY))
+}
+
+/// `dev-helper` builds only (`helper --once --store-root`): [`take_run_lock`]
+/// without the owner and DACL check, for a developer folder.
+#[cfg(feature = "dev-helper")]
+pub fn take_dev_lock(path: &Path) -> RunLock {
+    take_lock(path, None)
+}
+
+/// [`take_run_lock`]'s mechanics; `policy: None` skips only the owner and
+/// DACL check (`--store-root` dev stores, tests on user-owned temp files).
+pub(crate) fn take_lock(path: &Path, policy: Option<&AclPolicy>) -> RunLock {
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows::Win32::Storage::FileSystem::OPEN_ALWAYS;
+    let refuse = |m: String| DrivecapError::Config(format!("{}: {m}", path.display()));
+    let h = match OwnedHandle::open(
+        path,
+        GENERIC_READ | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_MODE(0),
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    ) {
+        Ok(h) => h,
+        Err(DrivecapError::Win32(e)) if e.code() == ERROR_SHARING_VIOLATION.to_hresult() => {
+            return RunLock::Busy;
+        }
+        Err(e) => return RunLock::Unavailable(e),
+    };
+    let checked = h.info().and_then(|info| {
+        check_file_identity(info.dwFileAttributes, info.nNumberOfLinks).map_err(refuse)?;
+        if let Some(policy) = policy {
+            let (owner, aces) = owner_and_dacl(h.0)?;
+            check_acl(&owner, &aces, policy).map_err(refuse)?;
+        }
+        Ok(())
+    });
+    match checked {
+        // SAFETY: ownership of the valid handle moves into the std
+        // OwnedHandle, which closes it; `into_raw` stops ours closing it.
+        Ok(()) => RunLock::Held(unsafe {
+            std::os::windows::io::OwnedHandle::from_raw_handle(h.into_raw().0)
+        }),
+        Err(e) => RunLock::Unavailable(e),
+    }
+}
+
 /// The helper's [`SnapStore`]: [`FsStore`] for listing, loading and
 /// retention, with saves through [`write_store_file`] into a volume
 /// directory checked on a no-follow handle.
@@ -445,6 +527,79 @@ mod tests {
         write_store_file(dir.path(), "a.json", b"new").unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         assert_eq!(std::fs::read(dir.path().join("a.json")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn run_lock_is_exclusive_while_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(RUN_LOCK_FILE);
+        let first = take_lock(&p, None);
+        assert!(matches!(first, RunLock::Held(_)), "{first:?}");
+        assert!(matches!(take_lock(&p, None), RunLock::Busy));
+        drop(first);
+        assert!(matches!(take_lock(&p, None), RunLock::Held(_)));
+    }
+
+    #[test]
+    fn run_lock_held_by_any_other_handle_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(RUN_LOCK_FILE);
+        std::fs::write(&p, b"").unwrap();
+        let other = std::fs::File::open(&p).unwrap();
+        assert!(matches!(take_lock(&p, None), RunLock::Busy));
+        drop(other);
+        assert!(matches!(take_lock(&p, None), RunLock::Held(_)));
+    }
+
+    #[test]
+    fn run_lock_that_cannot_be_trusted_is_unavailable_not_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory squatting the name.
+        let p = dir.path().join(RUN_LOCK_FILE);
+        std::fs::create_dir(&p).unwrap();
+        assert!(matches!(take_lock(&p, None), RunLock::Unavailable(_)));
+        // A hard-linked lock file.
+        let q = dir.path().join("other.lock");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"").unwrap();
+        std::fs::hard_link(&victim, &q).unwrap();
+        assert!(matches!(take_lock(&q, None), RunLock::Unavailable(_)));
+        // A plain file whose owner the policy does not trust (a user's
+        // temp file under the production policy, whatever the token).
+        let r = dir.path().join("user.lock");
+        let nobody = AclPolicy {
+            trusted: &[],
+            forbidden: u32::MAX,
+            inherit_only_counts: true,
+        };
+        assert!(matches!(
+            take_lock(&r, Some(&nobody)),
+            RunLock::Unavailable(_)
+        ));
+        // A missing folder.
+        let s = dir.path().join("gone").join(RUN_LOCK_FILE);
+        assert!(matches!(take_lock(&s, None), RunLock::Unavailable(_)));
+    }
+
+    #[test]
+    fn run_lock_policy_lets_nobody_else_open_it() {
+        use super::super::{AceInfo, SID_ADMINS, SID_SYSTEM};
+        let ace = |mask: u32, sid: &str| AceInfo {
+            ace_type: 0,
+            flags: 0x10,
+            mask,
+            sid: sid.into(),
+        };
+        let admin_only = [ace(0x001F_01FF, SID_SYSTEM), ace(0x001F_01FF, SID_ADMINS)];
+        assert_eq!(check_acl(SID_SYSTEM, &admin_only, &LOCK_POLICY), Ok(()));
+        // A read ACE would let its holder open the lock unshared and stop
+        // every run: refused, unlike under STORE_POLICY.
+        let read = [
+            ace(0x001F_01FF, SID_SYSTEM),
+            ace(0x0012_0089, "S-1-5-21-1-2-3-1001"),
+        ];
+        assert!(check_acl(SID_SYSTEM, &read, &LOCK_POLICY).is_err());
+        assert_eq!(check_acl(SID_SYSTEM, &read, &STORE_POLICY), Ok(()));
     }
 
     #[cfg(feature = "dev-helper")]

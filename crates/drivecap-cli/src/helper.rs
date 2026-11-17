@@ -8,7 +8,7 @@
 //! [`run`] is the testable core: the store, the per-volume [`MftSource`]
 //! factory, the request queue, the free-space query and the clock all come
 //! in through seams. The Win32 side ([`main`], in `helper/win32.rs`)
-//! verifies the store, takes the single-instance mutex, reads
+//! verifies the store, takes the run lock (`helper.lock`), reads
 //! `owner.json` and wires the production seams.
 //!
 //! Limits on what an unelevated caller can make SYSTEM do: at most one

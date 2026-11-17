@@ -13,6 +13,7 @@ use crate::alerts::AlertEvent;
 use crate::config::VolumeId;
 use crate::polling::VolState;
 use crate::snapshot_sched::{FailureKind, HelperOutcome, HelperStatus, LastRun};
+use crate::tray::TIP_MAX;
 use crate::volumes::VolumeKind;
 use drivecap_snap::snapshot::Reason;
 
@@ -21,6 +22,16 @@ impl Controller {
     /// successful start).
     pub fn helper_status(&self) -> Option<&HelperStatus> {
         self.helper_status.as_ref()
+    }
+
+    /// `tooltip` with the helper problem's note (`HelperStatus::tray_note`)
+    /// appended. The note always fits: the text before it is shortened
+    /// (ending in "…") so the whole stays within [`TIP_MAX`] UTF-16 units.
+    pub(super) fn with_helper_note(&self, tooltip: String) -> String {
+        match &self.helper_status {
+            Some(s) => append_within(tooltip, s.tray_note(), TIP_MAX),
+            None => tooltip,
+        }
     }
 
     /// "Where did the space go?" without a row has a volume to open (the
@@ -125,14 +136,15 @@ impl Controller {
         let (status, problem) = match outcome {
             HelperOutcome::Started { last_run } => match last_run {
                 LastRun::Ok | LastRun::Running => (None, None),
-                LastRun::InstanceBusy => {
-                    log::debug!("snapshot: the previous helper run found another instance");
-                    (None, None)
-                }
                 LastRun::StoreInsecure => {
                     let s = HelperStatus::StoreInsecure;
                     let msg = s.message();
                     (Some(s), Some((FailureKind::StoreInsecure, msg)))
+                }
+                LastRun::StoreLockUnavailable => {
+                    let s = HelperStatus::StoreLockUnavailable;
+                    let msg = s.message();
+                    (Some(s), Some((FailureKind::StoreLockUnavailable, msg)))
                 }
                 LastRun::Other(code) => {
                     let msg = format!("previous helper run exited {:#010x}", code as u32);
@@ -175,4 +187,22 @@ impl Controller {
             });
         }
     }
+}
+
+/// `base` + `note` in at most `max` UTF-16 units: `base` is cut (on a
+/// char boundary) and ends in "…" when both do not fit.
+fn append_within(base: String, note: &str, max: usize) -> String {
+    let units = |t: &str| t.encode_utf16().count();
+    if units(&base) + units(note) <= max {
+        return base + note;
+    }
+    let room = max.saturating_sub(units(note) + 1);
+    let mut cut = String::new();
+    for c in base.chars() {
+        if units(&cut) + c.len_utf16() > room {
+            break;
+        }
+        cut.push(c);
+    }
+    cut + "…" + note
 }

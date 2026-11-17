@@ -455,7 +455,7 @@ impl Controller {
         TrayState {
             dot,
             all_snoozed,
-            tooltip,
+            tooltip: self.with_helper_note(tooltip),
         }
     }
 

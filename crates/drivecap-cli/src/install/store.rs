@@ -2,7 +2,7 @@
 //! `%ProgramData%\Drivecap\` is observed without following links
 //! ([`observe`]) and kept, with its snapshot history, only when every
 //! entry is what the helper creates ([`super::keep::decide`]); then only
-//! `requests\` and `helper.log` are deleted. Otherwise the whole tree is
+//! `requests\`, `helper.log` and `helper.lock` are deleted. Otherwise the whole tree is
 //! deleted without following links and recreated with its protected
 //! DACLs. Either way `owner.json` is rewritten and every directory is
 //! checked as the helper checks it.

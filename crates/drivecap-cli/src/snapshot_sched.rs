@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use crate::config::VolumeId;
-use crate::helper_store::{HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED};
+use crate::helper_store::{HELPER_EXIT_STORE_LOCK_UNAVAILABLE, HELPER_EXIT_STORE_REFUSED};
 use crate::helper_task::SCHED_S_TASK_RUNNING;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -57,6 +57,8 @@ const SCHED_S_TASK_HAS_NOT_RUN: i32 = 0x0004_1303;
 pub enum FailureKind {
     Unavailable,
     StoreInsecure,
+    /// The helper could not take its run lock.
+    StoreLockUnavailable,
     Failed,
     /// The previous run ended with an unexpected code.
     LastRunFailed,
@@ -208,9 +210,10 @@ pub enum LastRun {
     /// Exit [`HELPER_EXIT_STORE_REFUSED`]: the store failed its trust
     /// checks (ADR-0005).
     StoreInsecure,
-    /// Exit [`HELPER_EXIT_INSTANCE_REFUSED`]: another helper instance held
-    /// the lock. Transient; the next run will do.
-    InstanceBusy,
+    /// Exit [`HELPER_EXIT_STORE_LOCK_UNAVAILABLE`]: the helper could not
+    /// take `helper.lock` for a reason other than another helper holding
+    /// it. Persistent, like [`Self::StoreInsecure`]: repair the install.
+    StoreLockUnavailable,
     /// Any other code (a crash, a kill by the time limit).
     Other(i32),
 }
@@ -221,7 +224,7 @@ pub fn classify_last_result(code: i32) -> LastRun {
         0 | SCHED_S_TASK_HAS_NOT_RUN => LastRun::Ok,
         SCHED_S_TASK_RUNNING => LastRun::Running,
         HELPER_EXIT_STORE_REFUSED => LastRun::StoreInsecure,
-        HELPER_EXIT_INSTANCE_REFUSED => LastRun::InstanceBusy,
+        HELPER_EXIT_STORE_LOCK_UNAVAILABLE => LastRun::StoreLockUnavailable,
         other => LastRun::Other(other),
     }
 }
@@ -246,6 +249,8 @@ pub enum HelperStatus {
     Unavailable(String),
     /// The store failed the helper's trust checks.
     StoreInsecure,
+    /// The helper could not take its run lock in the store.
+    StoreLockUnavailable,
 }
 
 impl HelperStatus {
@@ -255,6 +260,19 @@ impl HelperStatus {
             HelperStatus::Unavailable(why) => format!("helper not available ({why})"),
             HelperStatus::StoreInsecure => {
                 "snapshot store is insecure: repair the install".to_owned()
+            }
+            HelperStatus::StoreLockUnavailable => {
+                "snapshot store lock unavailable: repair the install".to_owned()
+            }
+        }
+    }
+
+    /// The short note the tray tooltip appends (`" · …"`).
+    pub fn tray_note(&self) -> &'static str {
+        match self {
+            HelperStatus::Unavailable(_) => " · snapshot helper not installed",
+            HelperStatus::StoreInsecure | HelperStatus::StoreLockUnavailable => {
+                " · snapshots: repair the install"
             }
         }
     }
@@ -479,7 +497,10 @@ mod tests {
         assert_eq!(classify_last_result(0x0004_1303), LastRun::Ok);
         assert_eq!(classify_last_result(0x0004_1301), LastRun::Running);
         assert_eq!(classify_last_result(0x4443_0001), LastRun::StoreInsecure);
-        assert_eq!(classify_last_result(0x4443_0002), LastRun::InstanceBusy);
+        assert_eq!(
+            classify_last_result(0x4443_0002),
+            LastRun::StoreLockUnavailable
+        );
         assert_eq!(classify_last_result(1), LastRun::Other(1));
     }
 
@@ -492,6 +513,21 @@ mod tests {
         assert_eq!(
             HelperStatus::Unavailable("helper task not installed".into()).message(),
             "helper not available (helper task not installed)"
+        );
+        assert_eq!(
+            HelperStatus::StoreLockUnavailable.message(),
+            "snapshot store lock unavailable: repair the install"
+        );
+    }
+
+    #[test]
+    fn tray_notes_say_what_to_do() {
+        let repair = " · snapshots: repair the install";
+        assert_eq!(HelperStatus::StoreInsecure.tray_note(), repair);
+        assert_eq!(HelperStatus::StoreLockUnavailable.tray_note(), repair);
+        assert_eq!(
+            HelperStatus::Unavailable("requests folder missing".into()).tray_note(),
+            " · snapshot helper not installed"
         );
     }
 }

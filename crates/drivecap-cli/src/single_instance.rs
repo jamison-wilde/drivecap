@@ -46,38 +46,6 @@ pub fn acquire(name: &str) -> Instance {
     Instance::Primary(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
-/// Outcome of [`acquire_strict`].
-#[derive(Debug)]
-pub enum Exclusive {
-    /// This process owns the mutex; keep the handle alive while running.
-    Acquired(OwnedHandle),
-    /// Another process holds it.
-    Running,
-    /// The named mutex could not be created or opened: another object
-    /// squats the name, or its DACL denies us. Never run unguarded.
-    Failed(windows::core::Error),
-}
-
-/// Fail-closed [`acquire`] for exclusion that is a security control (the
-/// SYSTEM helper, ADR-0005): any failure to own the named mutex is
-/// reported, never replaced by an unnamed one.
-pub fn acquire_strict(name: &str) -> Exclusive {
-    let wide = HSTRING::from(name);
-    // SAFETY: `wide` outlives the call; default security, not owned.
-    let handle = match unsafe { CreateMutexW(None, false, &wide) } {
-        Ok(h) => h,
-        Err(e) => return Exclusive::Failed(e),
-    };
-    // SAFETY: no pointers; reads this thread's last-error, set by CreateMutexW.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // SAFETY: `handle` is ours and closed exactly once here.
-        let _ = unsafe { CloseHandle(handle) };
-        return Exclusive::Running;
-    }
-    // SAFETY: a fresh, valid handle that nothing else owns.
-    Exclusive::Acquired(unsafe { OwnedHandle::from_raw_handle(handle.0) })
-}
-
 /// Primary without a guard: holds an unnamed mutex so the variant still
 /// carries a handle.
 fn unguarded() -> Instance {
@@ -187,29 +155,16 @@ mod tests {
     }
 
     #[test]
-    fn strict_acquire_is_exclusive() {
-        let name = format!("Local\\Drivecap-Test-{}-strict", std::process::id());
-        let first = acquire_strict(&name);
-        assert!(matches!(first, Exclusive::Acquired(_)));
-        assert!(matches!(acquire_strict(&name), Exclusive::Running));
-        drop(first);
-        assert!(matches!(acquire_strict(&name), Exclusive::Acquired(_)));
-    }
-
-    #[test]
-    fn strict_acquire_fails_closed_on_a_squatted_name() {
+    fn lenient_acquire_runs_anyway_on_a_squatted_name() {
         use windows::Win32::System::Threading::CreateEventW;
-        // Another object type under the mutex's name (a squat): the lenient
-        // acquire would run anyway; the strict one must refuse.
-        let name = format!("Local\\Drivecap-Test-{}-squat", std::process::id());
+        // Another object type under the mutex's name: the card's guard
+        // prefers two cards to none. (The SYSTEM helper's exclusion is the
+        // admin-only helper.lock, not a named object: helper_store.)
+        let name = format!(r"Local\Drivecap-Test-{}-squat", std::process::id());
         // SAFETY: `name` outlives the call; the handle is closed below.
         let event = unsafe { CreateEventW(None, true, false, &HSTRING::from(name.as_str())) }
             .expect("event");
-        assert!(matches!(acquire_strict(&name), Exclusive::Failed(_)));
-        assert!(
-            matches!(acquire(&name), Instance::Primary(_)),
-            "lenient runs anyway"
-        );
+        assert!(matches!(acquire(&name), Instance::Primary(_)));
         // SAFETY: closes the event created above, once.
         let _ = unsafe { CloseHandle(event) };
     }

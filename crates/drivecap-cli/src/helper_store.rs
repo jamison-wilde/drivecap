@@ -90,10 +90,14 @@ pub const SID_TRUSTED_INSTALLER: &str =
 pub const HELPER_EXIT_STORE_REFUSED: i32 = 0x4443_0001;
 const _: () = assert!(HELPER_EXIT_STORE_REFUSED > 0xFFFF);
 
-/// Exit code of `drivecap helper` when it cannot own its single-instance
-/// mutex (the name is squatted by another object, or its DACL denies
-/// SYSTEM): "DC" + 0002. The run is refused rather than unguarded.
-pub const HELPER_EXIT_INSTANCE_REFUSED: i32 = 0x4443_0002;
+/// Exit code of `drivecap helper` when it cannot take its run lock,
+/// `helper.lock` in the verified store root, for any reason but another
+/// helper holding it (that one exits 0): "DC" + 0002, "store lock
+/// unavailable". The lock is a link, a directory, untrusted, or cannot be
+/// created; it persists until a repair recreates the file, so the tray and
+/// the window treat it like [`HELPER_EXIT_STORE_REFUSED`] ("repair the
+/// install"), never as transient. The run is refused rather than unguarded.
+pub const HELPER_EXIT_STORE_LOCK_UNAVAILABLE: i32 = 0x4443_0002;
 
 /// Rights that let a holder replace or re-permission a directory's
 /// children without being able to write the directory's own data:

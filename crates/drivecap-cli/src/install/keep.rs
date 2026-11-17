@@ -14,8 +14,10 @@
 //!   anyone else is inherited (so resetting `snapshots\` controls it);
 //!   files are plain files with one link, directories are not junctions.
 //!
-//! `requests\` (user-written) and `helper.log` are not judged: the
-//! installer always deletes and recreates them. Anything else (an
+//! `requests\` (user-written), `helper.log` and `helper.lock` (the
+//! helper's run lock) are not judged: the installer always deletes them,
+//! and they are recreated (`requests\` by the installer, the other two by
+//! the next helper run). Anything else (an
 //! unknown name, a reparse point, a deeper folder, a user owner, an
 //! explicit ACE) means the tree is not the helper's: it is deleted and
 //! recreated, and its history is lost.
@@ -61,7 +63,7 @@ pub enum Decision {
 }
 
 /// Never judged: always deleted and recreated by the installer.
-pub const ALWAYS_RECREATED: [&str; 2] = ["requests", "helper.log"];
+pub const ALWAYS_RECREATED: [&str; 3] = ["requests", "helper.log", "helper.lock"];
 
 /// Rights anyone but SYSTEM and Administrators may hold anywhere in a
 /// kept tree: read (FILE_GENERIC_READ, or GENERIC_READ unmapped).
@@ -80,7 +82,7 @@ enum Role {
     /// A snapshot (or its temp) in a volume dir, `owner.json`,
     /// `attempts.json` (or their temps).
     StoreFile,
-    /// `requests\…`, `helper.log`: recreated regardless.
+    /// `requests\…`, `helper.log`, `helper.lock`: recreated regardless.
     Ignored,
 }
 
@@ -278,13 +280,20 @@ mod tests {
     }
 
     #[test]
-    fn requests_and_helper_log_are_not_judged() {
+    fn requests_helper_log_and_helper_lock_are_not_judged() {
         let mut t = healthy();
         t[3].owner = OWNER.into();
         t[3].links = 2;
         t[4].kind = Kind::Reparse;
         t.push(entry(&["requests", "x.json"], Kind::File, false, vec![]));
+        // A lock someone could open (a read ACE, a user owner, a link):
+        // deleted, and recreated by the next helper, never kept as is.
+        let mut lock = entry(&["helper.lock"], Kind::File, false, vec![ace(OWNER, FR, 0)]);
+        lock.owner = OWNER.into();
+        lock.links = 2;
+        t.push(lock);
         assert_eq!(decide(&t), Decision::Keep);
+        assert!(ALWAYS_RECREATED.contains(&"helper.lock"));
     }
 
     #[test]

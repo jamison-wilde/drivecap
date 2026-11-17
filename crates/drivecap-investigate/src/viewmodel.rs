@@ -31,15 +31,16 @@ pub enum HelperState {
     Ready,
     /// A run is in progress now.
     Running,
-    /// Its previous run was refused because another instance held the
-    /// lock: transient, it can be asked again.
-    Busy,
     /// Installed and can be asked; its previous run ended with this code.
     LastFailed(i32),
     /// Not installed, or its task cannot be read; the reason.
     Unavailable(String),
     /// Its previous run refused the store: the install needs repairing.
     StoreInsecure,
+    /// Its previous run could not take its run lock in the store (not
+    /// another helper: that one exits 0). Persistent, like
+    /// [`Self::StoreInsecure`]: the install needs repairing.
+    StoreLockUnavailable,
 }
 
 impl HelperState {
@@ -52,7 +53,7 @@ impl HelperState {
                 LastRun::Ok => HelperState::Ready,
                 LastRun::Running => HelperState::Running,
                 LastRun::StoreInsecure => HelperState::StoreInsecure,
-                LastRun::InstanceBusy => HelperState::Busy,
+                LastRun::StoreLockUnavailable => HelperState::StoreLockUnavailable,
                 LastRun::Other(c) => HelperState::LastFailed(c),
             },
         }
@@ -62,7 +63,9 @@ impl HelperState {
     pub fn can_refresh(&self) -> bool {
         !matches!(
             self,
-            HelperState::Unavailable(_) | HelperState::StoreInsecure
+            HelperState::Unavailable(_)
+                | HelperState::StoreInsecure
+                | HelperState::StoreLockUnavailable
         )
     }
 
@@ -71,6 +74,9 @@ impl HelperState {
         match self {
             HelperState::Unavailable(why) => Some(format!("helper not available ({why})")),
             HelperState::StoreInsecure => Some("store insecure — repair the install".into()),
+            HelperState::StoreLockUnavailable => {
+                Some("store lock unavailable — repair the install".into())
+            }
             _ => None,
         }
     }
@@ -317,7 +323,9 @@ pub fn timeout_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use drivecap_cli::helper_store::{HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED};
+    use drivecap_cli::helper_store::{
+        HELPER_EXIT_STORE_LOCK_UNAVAILABLE, HELPER_EXIT_STORE_REFUSED,
+    };
     use drivecap_snap::snapshot::Reason;
 
     const VOL: &str = r"\\?\Volume{4c1b2a3d-1111-2222-3333-444455556666}\";
@@ -394,9 +402,22 @@ mod tests {
                 })
             }
         );
-        let busy = HelperState::from_last_result(&Ok(HELPER_EXIT_INSTANCE_REFUSED));
-        assert_eq!(busy, HelperState::Busy);
-        assert!(busy.can_refresh(), "transient");
+        // The run lock could not be taken: persistent, shown like an
+        // insecure store, never retried as if transient.
+        let lock = HelperState::from_last_result(&Ok(HELPER_EXIT_STORE_LOCK_UNAVAILABLE));
+        assert_eq!(lock, HelperState::StoreLockUnavailable);
+        assert!(!lock.can_refresh());
+        assert_eq!(
+            lock.problem().as_deref(),
+            Some("store lock unavailable \u{2014} repair the install")
+        );
+        assert!(matches!(
+            plan_open(open(&old, None), &lock),
+            Plan::Show {
+                note: Some(Note::Stale { .. }),
+                ..
+            }
+        ));
         assert_eq!(HelperState::from_last_result(&Ok(0)), HelperState::Ready);
         assert_eq!(
             HelperState::from_last_result(&Ok(1)),

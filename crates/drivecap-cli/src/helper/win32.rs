@@ -1,5 +1,5 @@
-//! Win32 side of `drivecap helper`: store checks, the single-instance
-//! mutex, `owner.json`, volume enumeration and the production seams.
+//! Win32 side of `drivecap helper`: store checks, the run lock
+//! (`helper.lock`), `owner.json`, volume enumeration and the production seams.
 
 use std::path::{Path, PathBuf};
 
@@ -15,21 +15,15 @@ use super::{
 use crate::clock::SystemClock;
 use crate::error::DrivecapResult;
 use crate::helper_store::{
-    self, HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED, HelperFsStore,
+    self, HELPER_EXIT_STORE_LOCK_UNAVAILABLE, HELPER_EXIT_STORE_REFUSED, HelperFsStore, RunLock,
     ensure_store_subdir, is_sid_string, read_store_file, requests_dir_sddl, reset_dir_dacl,
     snapshots_dir_sddl, take_request, verify_requests_dir, verify_store_dir,
 };
 use crate::log::{self as drivecap_log, LogLevel};
 use crate::mft_source::{MftSource, Win32MftSource, volume_device_path};
 use crate::paths;
-use crate::single_instance::{self, Exclusive};
 use crate::snapshot_requests::request_order_key;
 use crate::volumes::{self, VolumeSource as _, Win32Volumes};
-
-/// Held while a helper runs: `IgnoreNew` does not bind
-/// `RunEx(TASK_RUN_IGNORE_CONSTRAINTS)`, so the task alone cannot keep two
-/// helpers apart (ADR-0005).
-pub const HELPER_MUTEX: &str = r"Global\Drivecap-Helper-v1";
 
 /// `dev-helper` builds only: `helper --once <mount> [--store-root <dir>]`
 /// snapshots one volume without a request file (live checks).
@@ -43,9 +37,10 @@ pub struct DevOnce {
     pub store_root: Option<PathBuf>,
 }
 
-/// `drivecap helper`: returns the process exit code — 0, or
-/// [`HELPER_EXIT_STORE_REFUSED`] when the store fails its trust checks
-/// (nothing is written then, the log included).
+/// `drivecap helper`: returns the process exit code — 0 (another helper
+/// running included), [`HELPER_EXIT_STORE_REFUSED`] when the store fails
+/// its trust checks (nothing is written then, the log included), or
+/// [`HELPER_EXIT_STORE_LOCK_UNAVAILABLE`] when the run lock cannot be taken.
 pub fn main(level: LogLevel, #[cfg(feature = "dev-helper")] dev: Option<DevOnce>) -> i32 {
     volumes::suppress_critical_error_dialogs();
     #[cfg(feature = "dev-helper")]
@@ -57,7 +52,8 @@ pub fn main(level: LogLevel, #[cfg(feature = "dev-helper")] dev: Option<DevOnce>
 
 fn production(level: LogLevel) -> i32 {
     // Verifies %ProgramData% before creating Drivecap\ (R2-a), then the
-    // store itself, then opens helper.log no-follow.
+    // store itself, then opens helper.log no-follow. The run lock lives in
+    // that verified root.
     let Ok(log_file) = helper_store::open_helper_log() else {
         // No safe place to log: the exit code (the task's Last Run
         // Result) is the only signal.
@@ -65,7 +61,7 @@ fn production(level: LogLevel) -> i32 {
     };
     drivecap_log::init_helper(level, Some(log_file));
     log::info!("helper {} starting", env!("CARGO_PKG_VERSION"));
-    let _guard = match guard(single_instance::acquire_strict(HELPER_MUTEX)) {
+    let _lock = match guard(helper_store::take_run_lock(&paths::helper_lock())) {
         Ok(h) => h,
         Err(code) => return code,
     };
@@ -108,21 +104,23 @@ fn production(level: LogLevel) -> i32 {
 }
 
 /// The helper's run guard, failing closed (ADR-0005): `Err(exit code)`
-/// unless this process owns [`HELPER_MUTEX`]. Another helper running
-/// exits 0; a name that cannot be owned (squatted by another object type,
-/// or a DACL denying SYSTEM) exits [`HELPER_EXIT_INSTANCE_REFUSED`], never
-/// "run anyway". Both are logged at warn: a squat and a real second run
-/// look the same from the task's side.
-fn guard(acquired: Exclusive) -> Result<std::os::windows::io::OwnedHandle, i32> {
-    match acquired {
-        Exclusive::Acquired(h) => Ok(h),
-        Exclusive::Running => {
-            log::warn!("helper: {HELPER_MUTEX} is held (another helper running?); exiting");
+/// unless this process holds `helper.lock`. `IgnoreNew` does not bind
+/// `RunEx(TASK_RUN_IGNORE_CONSTRAINTS)`, so the task alone cannot keep two
+/// helpers apart. The lock file sits in the admin-only store root and is
+/// opened unshared, so only SYSTEM or an administrator can hold it: busy
+/// means another helper, and this one exits 0 (that run's re-scan takes
+/// the requests). Any other failure exits
+/// [`HELPER_EXIT_STORE_LOCK_UNAVAILABLE`], never "run anyway".
+fn guard(lock: RunLock) -> Result<std::os::windows::io::OwnedHandle, i32> {
+    match lock {
+        RunLock::Held(h) => Ok(h),
+        RunLock::Busy => {
+            log::info!("helper: another helper holds helper.lock; exiting");
             Err(0)
         }
-        Exclusive::Failed(e) => {
-            log::warn!("helper: cannot own {HELPER_MUTEX} ({e}); refusing to run");
-            Err(HELPER_EXIT_INSTANCE_REFUSED)
+        RunLock::Unavailable(e) => {
+            log::error!("helper: cannot take helper.lock ({e}); refusing to run");
+            Err(HELPER_EXIT_STORE_LOCK_UNAVAILABLE)
         }
     }
 }
@@ -466,7 +464,7 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
         None => prepare_verified_store(),
         Some(root) => prepare_dev_store(root),
     };
-    let (store, owner, log_file) = match prepared {
+    let (store, owner, log_file, lock) = match prepared {
         Ok(p) => p,
         Err(e) => {
             println!("store refused: {e}");
@@ -474,10 +472,10 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
         }
     };
     drivecap_log::init_helper(level, Some(log_file));
-    let _guard = match guard(single_instance::acquire_strict(HELPER_MUTEX)) {
+    let _lock = match guard(lock) {
         Ok(h) => h,
         Err(code) => {
-            println!("helper mutex not acquired (exit {code:#x}); see helper.log");
+            println!("helper.lock not taken (exit {code:#x}); see helper.log");
             return code.max(1);
         }
     };
@@ -497,12 +495,13 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
 }
 
 #[cfg(feature = "dev-helper")]
-type Prepared = (HelperFsStore, Owner, std::fs::File);
+type Prepared = (HelperFsStore, Owner, std::fs::File, RunLock);
 
 /// The production store checks, as [`production`] runs them.
 #[cfg(feature = "dev-helper")]
 fn prepare_verified_store() -> DrivecapResult<Prepared> {
     let log_file = helper_store::open_helper_log()?;
+    let lock = helper_store::take_run_lock(&paths::helper_lock());
     let owner = load_owner(&paths::owner_json())?;
     let owner = if owner.sid.is_some() {
         owner
@@ -511,7 +510,7 @@ fn prepare_verified_store() -> DrivecapResult<Prepared> {
     };
     let snapshots = paths::snapshot_root();
     ensure_snapshots_dir(&snapshots, owner.sid.as_deref())?;
-    Ok((HelperFsStore::new(snapshots), owner, log_file))
+    Ok((HelperFsStore::new(snapshots), owner, log_file, lock))
 }
 
 /// A developer folder: created as needed, no ACL checks (files are still
@@ -522,10 +521,12 @@ fn prepare_dev_store(root: &Path) -> DrivecapResult<Prepared> {
     std::fs::create_dir_all(&snapshots)
         .map_err(|e| crate::error::DrivecapError::io(&snapshots, e))?;
     let log_file = helper_store::open_dev_append(&root.join("helper.log"))?;
+    let lock = helper_store::take_dev_lock(&root.join(helper_store::RUN_LOCK_FILE));
     Ok((
         HelperFsStore::unverified(snapshots),
         token_owner()?,
         log_file,
+        lock,
     ))
 }
 
@@ -608,14 +609,28 @@ mod tests {
 
     #[test]
     fn helper_guard_fails_closed() {
-        let e = windows::core::Error::from(windows::core::HRESULT(0x8007_0006u32 as i32));
+        let e = crate::error::DrivecapError::Config("helper.lock: is a directory".into());
         assert_eq!(
-            guard(Exclusive::Failed(e)).unwrap_err(),
-            HELPER_EXIT_INSTANCE_REFUSED
+            guard(RunLock::Unavailable(e)).unwrap_err(),
+            HELPER_EXIT_STORE_LOCK_UNAVAILABLE
         );
-        assert_eq!(guard(Exclusive::Running).unwrap_err(), 0);
-        let name = format!(r"Local\Drivecap-Test-{}-guard", std::process::id());
-        assert!(guard(single_instance::acquire_strict(&name)).is_ok());
+        assert_eq!(guard(RunLock::Busy).unwrap_err(), 0, "another helper");
+    }
+
+    #[test]
+    fn helper_guard_refuses_while_another_handle_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(helper_store::RUN_LOCK_FILE);
+        let held = guard(helper_store::take_lock(&p, None)).expect("first run");
+        assert_eq!(guard(helper_store::take_lock(&p, None)).unwrap_err(), 0);
+        drop(held);
+        assert!(guard(helper_store::take_lock(&p, None)).is_ok());
+        // The production lock refuses a file it cannot trust (a user-owned
+        // temp file): never "already running".
+        assert_eq!(
+            guard(helper_store::take_run_lock(&p)).unwrap_err(),
+            HELPER_EXIT_STORE_LOCK_UNAVAILABLE
+        );
     }
 
     #[test]

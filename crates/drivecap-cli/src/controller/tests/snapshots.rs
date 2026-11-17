@@ -278,8 +278,63 @@ fn helper_results_set_the_status() {
     let insecure = LastRun::StoreInsecure;
     result(&mut c, HelperOutcome::Started { last_run: insecure });
     assert_eq!(c.helper_status(), Some(&HelperStatus::StoreInsecure));
-    // Another instance held the lock: transient, the status clears.
-    let busy = LastRun::InstanceBusy;
-    result(&mut c, HelperOutcome::Started { last_run: busy });
+    // The run lock could not be taken: persistent, like an insecure store.
+    let lock = LastRun::StoreLockUnavailable;
+    result(&mut c, HelperOutcome::Started { last_run: lock });
+    assert_eq!(c.helper_status(), Some(&HelperStatus::StoreLockUnavailable));
+    // A good run clears it.
+    let ok = LastRun::Ok;
+    result(&mut c, HelperOutcome::Started { last_run: ok });
     assert_eq!(c.helper_status(), None);
+}
+
+#[test]
+fn tray_tooltip_carries_the_helper_problem() {
+    let mut c = ctl();
+    let result = |c: &mut Controller, o: HelperOutcome| c.handle(Input::HelperResult(o), T0);
+    let healthy = c.tray_state(T0).tooltip;
+    let insecure = LastRun::StoreInsecure;
+    result(&mut c, HelperOutcome::Started { last_run: insecure });
+    assert_eq!(
+        c.tray_state(T0).tooltip,
+        format!("{healthy} · snapshots: repair the install")
+    );
+    result(
+        &mut c,
+        HelperOutcome::Unavailable("helper task not installed".into()),
+    );
+    assert_eq!(
+        c.tray_state(T0).tooltip,
+        format!("{healthy} · snapshot helper not installed")
+    );
+    let ok = LastRun::Ok;
+    result(&mut c, HelperOutcome::Started { last_run: ok });
+    assert_eq!(c.tray_state(T0).tooltip, healthy);
+}
+
+#[test]
+fn helper_note_survives_a_tooltip_at_its_length_limit() {
+    let long = format!(r"\nas\{}", "b".repeat(150));
+    let info = VolumeInfo {
+        id: VolumeId(long.clone()),
+        root: long.clone(),
+        label: long,
+        ..nas_info()
+    };
+    let mut c = Controller::new(Config::default(), true, T0);
+    scan(&mut c, vec![info.clone()], T0);
+    let free = Some(gb(1.0));
+    c.handle(Input::Sample { id: info.id, free }, T0);
+    let insecure = LastRun::StoreInsecure;
+    c.handle(
+        Input::HelperResult(HelperOutcome::Started { last_run: insecure }),
+        T0,
+    );
+    let tip = c.tray_state(T0).tooltip;
+    assert_eq!(tip.encode_utf16().count(), crate::tray::TIP_MAX, "{tip}");
+    assert!(
+        tip.ends_with("\u{2026} \u{b7} snapshots: repair the install"),
+        "{tip}"
+    );
+    assert!(tip.starts_with(r"Drivecap — \nas\bbb"), "{tip}");
 }

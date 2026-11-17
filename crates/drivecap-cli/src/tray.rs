@@ -32,7 +32,7 @@ use crate::theme;
 /// Our one icon's id.
 const TRAY_UID: u32 = 1;
 /// `szTip` holds 128 UTF-16 units including the terminating NUL.
-const TIP_MAX: usize = 127;
+pub const TIP_MAX: usize = 127;
 /// `NIN_SELECT | NINF_KEY`: Enter/Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// A click reported by the other channel within this window is the same click.
