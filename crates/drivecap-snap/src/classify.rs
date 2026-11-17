@@ -1,11 +1,11 @@
 //! Cleanup categories and the three safety tags (spec §5.4).
 //!
-//! Conservative by design: a tag is only given when a name rule says what
-//! a folder or file is; anything unrecognised is [`Category::Other`] with
-//! no tag, never "safe" by default. Rules work on full paths
-//! (case-insensitive) plus the [`DirFlags`] a snapshot records, because a
-//! pruned tree cannot answer "is there a `Cargo.toml` beside this
-//! `target`?".
+//! Conservative by design: a tag is only given when a rule says what a
+//! folder or file is; anything unrecognised is [`Category::Other`] with no
+//! tag, never "safe" by default. Rules work on the path below the volume's
+//! mount (case-insensitive) plus the [`DirFlags`] the snapshot recorded
+//! for the folder and its parent — `target` / `build` / `node_modules` are
+//! build output only beside a project marker file.
 
 use crate::tree::DirFlags;
 
@@ -23,7 +23,7 @@ pub enum Safety {
 /// What a folder or file is, as far as cleanup is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Category {
-    /// `target`, `node_modules`, `build` under a project.
+    /// `target`, `node_modules`, `build` beside a project marker file.
     BuildOutput,
     /// npm / pnpm / pip / NuGet / gradle / cargo caches.
     PackageCache,
@@ -31,10 +31,12 @@ pub enum Category {
     Temp,
     /// Crash dumps.
     CrashDumps,
-    /// An old installer or archive in Downloads.
+    /// An old installer in Downloads.
     Installer,
     /// Anything else in Downloads.
     Downloads,
+    /// The Recycle Bin (emptying it is the user's call).
+    RecycleBin,
     /// A git worktree (a folder with a `.git` file).
     Worktree,
     /// A folder in a worktrees folder with no git link at all.
@@ -43,12 +45,26 @@ pub enum Category {
     Emulator,
     /// A virtual machine disk (WSL, Docker, Hyper-V, VirtualBox, …).
     VmDisk,
-    /// A VirtualBox saved state.
+    /// A VM checkpoint or saved state.
     VmSnapshot,
-    /// Windows, Program Files, hibernation / page / swap files, VSS.
+    /// Windows, Program Files, upgrade leftovers, hibernation / page /
+    /// swap files, VSS.
     System,
     /// Not recognised.
     Other,
+}
+
+/// What [`classify_dir`] needs to know about a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirInput<'a> {
+    /// The volume's mount (`C:\`, or `C:\dev\` for a folder mount).
+    pub root: &'a str,
+    /// The folder's full path under `root`.
+    pub path: &'a str,
+    /// The folder's own flags.
+    pub flags: DirFlags,
+    /// The parent folder's flags (default for the root).
+    pub parent_flags: DirFlags,
 }
 
 /// Downloads installers older than this are likely safe.
@@ -60,19 +76,90 @@ const PACKAGE_CACHES: [&[&str]; 8] = [
     &["npm-cache"],
     &["pnpm-cache"],
     &["pip", "cache"],
-    &["nuget"],
+    &["appdata", "local", "nuget"],
     &[".nuget", "packages"],
     &[".gradle", "caches"],
     &[".cargo", "registry"],
     &[".cargo", "git"],
 ];
 const USER_TEMP: &[&str] = &["appdata", "local", "temp"];
+const CRASH_DUMPS: &[&str] = &["appdata", "local", "crashdumps"];
 const ANDROID_AVD: &[&str] = &[".android", "avd"];
-/// Build output whose whole subtree is rebuildable.
-const BUILD_TREES: [&str; 2] = ["target", "node_modules"];
+/// Build output folder names, tagged only beside a project marker.
+const BUILD_DIRS: [&str; 3] = ["target", "build", "node_modules"];
+/// Volume-root folders that belong to Windows (prefix match for
+/// `Program Files*`).
+const SYSTEM_ROOTS: [&str; 5] = [
+    "windows",
+    "system volume information",
+    "$windows.~bt",
+    "$windows.~ws",
+    "$winreagent",
+];
+const RECYCLE_BIN: &str = "$recycle.bin";
 const SYSTEM_FILES: [&str; 3] = ["hiberfil.sys", "pagefile.sys", "swapfile.sys"];
 const VM_DISK_EXTS: [&str; 5] = ["vhdx", "vhd", "qcow2", "vmdk", "vdi"];
-const INSTALLER_EXTS: [&str; 4] = ["iso", "msi", "exe", "zip"];
+/// Hyper-V checkpoints and VMware snapshot state / memory.
+const VM_SNAPSHOT_EXTS: [&str; 3] = ["avhdx", "vmsn", "vmem"];
+const INSTALLER_EXTS: [&str; 3] = ["iso", "msi", "exe"];
+
+/// Lowercase path components below `root` (the mount). A path outside
+/// `root` falls back to stripping its own drive or volume-GUID root.
+fn components(root: &str, path: &str) -> Vec<String> {
+    let lower = path.to_lowercase();
+    let r = root.trim_end_matches(['\\', '/']).to_lowercase();
+    let rest = match lower.strip_prefix(&r) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['\\', '/']) => rest.to_string(),
+        _ => {
+            let s = lower.strip_prefix(r"\\?\").unwrap_or(&lower);
+            s.split_once(['\\', '/'])
+                .map_or(String::new(), |(_, r)| r.to_string())
+        }
+    };
+    rest.split(['\\', '/'])
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn contains_seq(c: &[String], seq: &[&str]) -> bool {
+    c.windows(seq.len())
+        .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+}
+
+/// Under a Windows-owned folder at the volume root.
+fn under_system_root(c: &[String]) -> bool {
+    c.first()
+        .is_some_and(|top| SYSTEM_ROOTS.contains(&top.as_str()) || top.starts_with("program files"))
+}
+
+/// `<root>\Users\<name>\Downloads\…`.
+fn in_downloads(c: &[String]) -> bool {
+    c.len() >= 3 && c[0] == "users" && c[2] == "downloads"
+}
+
+/// Location rules shared by folders and (via their parent) files.
+fn classify_location(c: &[String]) -> (Category, Option<Safety>) {
+    use Category as C;
+    use Safety::{CheckFirst, LikelySafe};
+    if under_system_root(c) {
+        (C::System, Some(Safety::System))
+    } else if c.first().is_some_and(|t| t == RECYCLE_BIN) {
+        (C::RecycleBin, Some(CheckFirst))
+    } else if contains_seq(c, ANDROID_AVD) {
+        (C::Emulator, Some(CheckFirst))
+    } else if contains_seq(c, USER_TEMP) {
+        (C::Temp, Some(LikelySafe))
+    } else if contains_seq(c, CRASH_DUMPS) {
+        (C::CrashDumps, Some(LikelySafe))
+    } else if PACKAGE_CACHES.iter().any(|seq| contains_seq(c, seq)) {
+        (C::PackageCache, Some(LikelySafe))
+    } else if in_downloads(c) {
+        (C::Downloads, Some(CheckFirst))
+    } else {
+        (C::Other, None)
+    }
+}
 
 /// The tag's display text.
 pub fn label(s: Safety) -> &'static str {
@@ -83,85 +170,44 @@ pub fn label(s: Safety) -> &'static str {
     }
 }
 
-/// Lowercase path components below the volume root (`X:` or
-/// `\\?\Volume{…}`).
-fn components(path: &str) -> Vec<String> {
-    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
-    rest.split(['\\', '/'])
-        .filter(|c| !c.is_empty())
-        .skip(1)
-        .map(str::to_lowercase)
-        .collect()
-}
-
-fn contains_seq(c: &[String], seq: &[&str]) -> bool {
-    c.windows(seq.len())
-        .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
-}
-
-/// Windows, Program Files* and System Volume Information at the volume
-/// root, and everything under them.
-fn under_system_root(c: &[String]) -> bool {
-    c.first().is_some_and(|top| {
-        top == "windows" || top == "system volume information" || top.starts_with("program files")
-    })
-}
-
-/// Name rules shared by folders and (via their parent) files.
-fn classify_components(c: &[String]) -> (Category, Option<Safety>) {
-    use Category as C;
-    use Safety::{CheckFirst, LikelySafe};
-    if under_system_root(c) {
-        return (C::System, Some(Safety::System));
-    }
-    if contains_seq(c, ANDROID_AVD) {
-        return (C::Emulator, Some(CheckFirst));
-    }
-    if contains_seq(c, USER_TEMP) {
-        return (C::Temp, Some(LikelySafe));
-    }
-    if c.iter().any(|x| x == "crashdumps") {
-        return (C::CrashDumps, Some(LikelySafe));
-    }
-    if PACKAGE_CACHES.iter().any(|seq| contains_seq(c, seq)) {
-        return (C::PackageCache, Some(LikelySafe));
-    }
-    // Not directly under the volume root: index ≥ 1. `build` is a common
-    // human-chosen folder name, so only the folder itself matches.
-    let in_build_tree = c.iter().skip(1).any(|x| BUILD_TREES.contains(&x.as_str()));
-    if in_build_tree || (c.len() >= 2 && c.last().is_some_and(|x| x == "build")) {
-        return (C::BuildOutput, Some(LikelySafe));
-    }
-    if c.iter().any(|x| x == "downloads") {
-        return (C::Downloads, Some(CheckFirst));
-    }
-    (C::Other, None)
-}
-
-/// A folder's category and tag from its full path and recorded flags.
+/// A folder's category and tag.
 ///
 /// The worktree flags apply to the folder itself only: a worktree's
 /// `target` child is still build output.
-pub fn classify_dir(path: &str, flags: DirFlags) -> (Category, Option<Safety>) {
-    let c = components(path);
+pub fn classify_dir(d: &DirInput<'_>) -> (Category, Option<Safety>) {
+    let c = components(d.root, d.path);
     if under_system_root(&c) {
         return (Category::System, Some(Safety::System));
     }
-    if flags.has_git_file {
+    if d.flags.has_git_file {
         return (Category::Worktree, Some(Safety::CheckFirst));
     }
-    if flags.under_worktrees_dir && !flags.has_git_dir {
+    if d.flags.under_worktrees_dir && !d.flags.has_git_dir {
         return (Category::OrphanedWorktree, Some(Safety::CheckFirst));
     }
-    classify_components(&c)
+    let located = classify_location(&c);
+    if located.0 != Category::Other {
+        return located;
+    }
+    let is_build_name = c.last().is_some_and(|n| BUILD_DIRS.contains(&n.as_str()));
+    if is_build_name && d.parent_flags.has_project_marker {
+        return (Category::BuildOutput, Some(Safety::LikelySafe));
+    }
+    located
 }
 
-/// A file's category and tag from its full path and last-modified time.
+/// A file's category and tag from its full path under `root` and its
+/// last-modified time.
 ///
-/// An installer or archive in Downloads is likely safe only when its
-/// modified time is known and more than 30 days before `now_unix`.
-pub fn classify_file(path: &str, modified_unix: i64, now_unix: i64) -> (Category, Option<Safety>) {
-    let c = components(path);
+/// An installer in Downloads is likely safe only when its modified time is
+/// known and more than 30 days before `now_unix`.
+pub fn classify_file(
+    root: &str,
+    path: &str,
+    modified_unix: i64,
+    now_unix: i64,
+) -> (Category, Option<Safety>) {
+    let c = components(root, path);
     let Some((name, parent)) = c.split_last() else {
         return (Category::Other, None);
     };
@@ -172,10 +218,11 @@ pub fn classify_file(path: &str, modified_unix: i64, now_unix: i64) -> (Category
     if VM_DISK_EXTS.contains(&ext) {
         return (Category::VmDisk, Some(Safety::System));
     }
-    if ext == "sav" && parent.last().is_some_and(|p| p == "snapshots") {
+    let vbox_saved = ext == "sav" && parent.last().is_some_and(|p| p == "snapshots");
+    if vbox_saved || VM_SNAPSHOT_EXTS.contains(&ext) {
         return (Category::VmSnapshot, Some(Safety::CheckFirst));
     }
-    let class = classify_components(parent);
+    let class = classify_location(parent);
     if class.0 == Category::Downloads
         && INSTALLER_EXTS.contains(&ext)
         && modified_unix > 0
@@ -192,16 +239,32 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
     const DAY: i64 = 86_400;
+    const C: &str = r"C:\";
     const SAFE: Option<Safety> = Some(Safety::LikelySafe);
     const CHECK: Option<Safety> = Some(Safety::CheckFirst);
     const SYS: Option<Safety> = Some(Safety::System);
+    const PROJECT: DirFlags = DirFlags {
+        has_git_file: false,
+        has_git_dir: false,
+        under_worktrees_dir: false,
+        has_project_marker: true,
+    };
+
+    fn dir_with(path: &str, flags: DirFlags, parent_flags: DirFlags) -> (Category, Option<Safety>) {
+        classify_dir(&DirInput {
+            root: C,
+            path,
+            flags,
+            parent_flags,
+        })
+    }
 
     fn d(path: &str) -> (Category, Option<Safety>) {
-        classify_dir(path, DirFlags::default())
+        dir_with(path, DirFlags::default(), DirFlags::default())
     }
 
     fn f(path: &str) -> (Category, Option<Safety>) {
-        classify_file(path, NOW - DAY, NOW)
+        classify_file(C, path, NOW - DAY, NOW)
     }
 
     #[test]
@@ -212,32 +275,39 @@ mod tests {
     }
 
     #[test]
-    fn build_output_under_a_project_is_likely_safe() {
+    fn build_output_beside_a_project_marker_is_likely_safe() {
         for p in [
             r"C:\dev\proj\target",
-            r"C:\dev\proj\target\debug",
             r"c:\dev\app\NODE_MODULES",
-            r"C:\dev\app\node_modules\left-pad",
             r"C:\dev\app\build",
         ] {
-            assert_eq!(d(p), (Category::BuildOutput, SAFE), "{p}");
+            assert_eq!(
+                dir_with(p, DirFlags::default(), PROJECT),
+                (Category::BuildOutput, SAFE),
+                "{p}"
+            );
         }
-        assert_eq!(
-            f(r"C:\dev\proj\target\debug\app.exe"),
-            (Category::BuildOutput, SAFE)
-        );
     }
 
     #[test]
-    fn build_names_at_drive_root_or_as_project_parent_are_untagged() {
+    fn build_names_without_project_marker_are_untagged() {
         for p in [
-            r"C:\target",
-            r"D:\build",
+            r"C:\Users\me\Documents\Target",
+            r"C:\dev\build",
+            r"C:\dev\proj\target\debug",
             r"C:\node_modules",
-            r"C:\dev\build\my-project",
         ] {
             assert_eq!(d(p), (Category::Other, None), "{p}");
         }
+        assert_eq!(
+            dir_with(r"C:\dev\proj\src", DirFlags::default(), PROJECT),
+            (Category::Other, None),
+            "only the three names"
+        );
+        assert_eq!(
+            f(r"C:\dev\proj\target\debug\app.exe"),
+            (Category::Other, None)
+        );
     }
 
     #[test]
@@ -247,6 +317,7 @@ mod tests {
             r"C:\Users\me\AppData\Local\pnpm-cache\v3",
             r"C:\Users\me\AppData\Local\pip\cache",
             r"C:\Users\me\AppData\Local\NuGet",
+            r"C:\Users\me\AppData\Local\NuGet\v3-cache",
             r"C:\Users\me\.nuget\packages",
             r"C:\Users\me\.gradle\caches",
             r"C:\Users\me\.cargo\registry",
@@ -254,12 +325,14 @@ mod tests {
         ] {
             assert_eq!(d(p), (Category::PackageCache, SAFE), "{p}");
         }
-        assert_eq!(
-            d(r"C:\Users\me\.cargo"),
-            (Category::Other, None),
-            "bin lives here"
-        );
-        assert_eq!(d(r"C:\Users\me\AppData\Local\pip"), (Category::Other, None));
+        for p in [
+            r"C:\Users\me\.cargo",
+            r"C:\Users\me\AppData\Local\pip",
+            r"C:\Users\me\AppData\Roaming\NuGet",
+            r"C:\dev\proj\NuGet",
+        ] {
+            assert_eq!(d(p), (Category::Other, None), "{p}");
+        }
     }
 
     #[test]
@@ -272,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn crash_dumps_are_likely_safe() {
+    fn crash_dumps_under_appdata_are_likely_safe() {
         assert_eq!(
             d(r"C:\Users\me\AppData\Local\CrashDumps"),
             (Category::CrashDumps, SAFE)
@@ -281,44 +354,70 @@ mod tests {
             f(r"C:\Users\me\AppData\Local\CrashDumps\app.exe.1234.dmp"),
             (Category::CrashDumps, SAFE)
         );
+        assert_eq!(
+            d(r"C:\dev\proj\tests\CrashDumps"),
+            (Category::Other, None),
+            "fixtures"
+        );
     }
 
     #[test]
-    fn downloads_iso_29_days_check_first_31_days_safe() {
+    fn downloads_installer_29_days_check_first_31_days_safe() {
         let iso = r"C:\Users\me\Downloads\ubuntu.iso";
         assert_eq!(
-            classify_file(iso, NOW - 29 * DAY, NOW),
+            classify_file(C, iso, NOW - 29 * DAY, NOW),
             (Category::Downloads, CHECK)
         );
         assert_eq!(
-            classify_file(iso, NOW - 31 * DAY, NOW),
+            classify_file(C, iso, NOW - 31 * DAY, NOW),
             (Category::Installer, SAFE)
         );
-        for ext in ["msi", "EXE", "zip"] {
+        for ext in ["msi", "EXE"] {
             let p = format!(r"C:\Users\me\Downloads\setup.{ext}");
             assert_eq!(
-                classify_file(&p, NOW - 31 * DAY, NOW),
+                classify_file(C, &p, NOW - 31 * DAY, NOW),
                 (Category::Installer, SAFE),
                 "{p}"
             );
         }
         assert_eq!(
-            classify_file(iso, 0, NOW),
+            classify_file(
+                C,
+                r"C:\Users\me\Downloads\takeout.zip",
+                NOW - 400 * DAY,
+                NOW
+            ),
+            (Category::Downloads, CHECK),
+            "archives may be the only copy"
+        );
+        assert_eq!(
+            classify_file(C, iso, 0, NOW),
             (Category::Downloads, CHECK),
             "unknown age"
         );
     }
 
     #[test]
-    fn downloads_in_general_check_first() {
+    fn downloads_is_the_profile_folder_only() {
         assert_eq!(d(r"C:\Users\me\Downloads"), (Category::Downloads, CHECK));
         assert_eq!(
             d(r"C:\Users\me\Downloads\photos"),
             (Category::Downloads, CHECK)
         );
         assert_eq!(
-            classify_file(r"C:\Users\me\Downloads\thesis.pdf", NOW - 400 * DAY, NOW),
+            classify_file(C, r"C:\Users\me\Downloads\thesis.pdf", NOW - 400 * DAY, NOW),
             (Category::Downloads, CHECK)
+        );
+        assert_eq!(d(r"C:\dev\site\public\downloads"), (Category::Other, None));
+        assert_eq!(
+            classify_file(
+                C,
+                r"C:\dev\site\public\downloads\setup.exe",
+                NOW - 400 * DAY,
+                NOW
+            ),
+            (Category::Other, None),
+            "a project's shipped artifact"
         );
     }
 
@@ -329,7 +428,7 @@ mod tests {
             ..DirFlags::default()
         };
         assert_eq!(
-            classify_dir(r"C:\dev\proj-feat", wt),
+            dir_with(r"C:\dev\proj-feat", wt, DirFlags::default()),
             (Category::Worktree, CHECK)
         );
         let in_dir = DirFlags {
@@ -337,7 +436,7 @@ mod tests {
             ..wt
         };
         assert_eq!(
-            classify_dir(r"C:\dev\p\.worktrees\build", in_dir),
+            dir_with(r"C:\dev\p\.worktrees\build", in_dir, PROJECT),
             (Category::Worktree, CHECK),
             "flag beats the build name"
         );
@@ -349,20 +448,18 @@ mod tests {
             under_worktrees_dir: true,
             ..DirFlags::default()
         };
-        assert_eq!(
-            classify_dir(r"C:\dev\p\.worktrees\old", orphan),
-            (Category::OrphanedWorktree, CHECK)
-        );
-        assert_eq!(
-            classify_dir(r"C:\dev\p\worktrees\old", orphan),
-            (Category::OrphanedWorktree, CHECK)
-        );
+        for p in [r"C:\dev\p\.worktrees\old", r"C:\dev\p\worktrees\old"] {
+            assert_eq!(
+                dir_with(p, orphan, DirFlags::default()),
+                (Category::OrphanedWorktree, CHECK)
+            );
+        }
         let clone = DirFlags {
             has_git_dir: true,
             ..orphan
         };
         assert_eq!(
-            classify_dir(r"C:\dev\p\worktrees\clone", clone),
+            dir_with(r"C:\dev\p\worktrees\clone", clone, DirFlags::default()),
             (Category::Other, None),
             "a full clone has its git"
         );
@@ -371,7 +468,11 @@ mod tests {
     #[test]
     fn worktree_target_child_still_safe() {
         assert_eq!(
-            d(r"C:\dev\p\.worktrees\feat\target"),
+            dir_with(
+                r"C:\dev\p\.worktrees\feat\target",
+                DirFlags::default(),
+                PROJECT
+            ),
             (Category::BuildOutput, SAFE)
         );
     }
@@ -406,11 +507,15 @@ mod tests {
     }
 
     #[test]
-    fn virtualbox_saved_state_is_vm_snapshot_check_first() {
-        assert_eq!(
-            f(r"C:\Users\me\VirtualBox VMs\win\Snapshots\2024-01-01T00-00-00-000000000Z.sav"),
-            (Category::VmSnapshot, CHECK)
-        );
+    fn vm_snapshots_check_first() {
+        for p in [
+            r"C:\Users\me\VirtualBox VMs\win\Snapshots\2024-01-01T00-00-00-000000000Z.sav",
+            r"C:\ProgramData\Hyper-V\vm\disk_8F3C.avhdx",
+            r"D:\vms\win\win-Snapshot1.vmsn",
+            r"D:\vms\win\win-Snapshot1.vmem",
+        ] {
+            assert_eq!(f(p), (Category::VmSnapshot, CHECK), "{p}");
+        }
         assert_eq!(f(r"C:\games\save\slot1.sav"), (Category::Other, None));
     }
 
@@ -421,6 +526,7 @@ mod tests {
             r"C:\pagefile.sys",
             r"C:\swapfile.sys",
             r"C:\Windows\System32\big.dll",
+            r"C:\$Windows.~BT\Sources\install.esd",
         ] {
             assert_eq!(f(p), (Category::System, SYS), "{p}");
         }
@@ -429,16 +535,32 @@ mod tests {
             r"C:\Windows\Temp",
             r"C:\Program Files",
             r"C:\Program Files (x86)\app\node_modules",
-            r"C:\ProgramFiles-not\x",
             r"C:\System Volume Information",
+            r"C:\$Windows.~BT",
+            r"C:\$WINDOWS.~WS",
+            r"C:\$WinREAgent",
         ] {
-            let want = if p.contains("not") {
-                (Category::Other, None)
-            } else {
-                (Category::System, SYS)
-            };
-            assert_eq!(d(p), want, "{p}");
+            assert_eq!(d(p), (Category::System, SYS), "{p}");
         }
+        assert_eq!(d(r"C:\ProgramFiles-not\x"), (Category::Other, None));
+        assert_eq!(
+            d(r"C:\dev\proj\Windows"),
+            (Category::Other, None),
+            "not at the root"
+        );
+    }
+
+    #[test]
+    fn recycle_bin_check_first() {
+        assert_eq!(d(r"C:\$Recycle.Bin"), (Category::RecycleBin, CHECK));
+        assert_eq!(
+            d(r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1000"),
+            (Category::RecycleBin, CHECK)
+        );
+        assert_eq!(
+            f(r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1000\$R1A2B3C.iso"),
+            (Category::RecycleBin, CHECK)
+        );
     }
 
     #[test]
@@ -454,13 +576,38 @@ mod tests {
     }
 
     #[test]
-    fn volume_guid_paths_classify_like_drive_paths() {
-        let g = r"\\?\Volume{0b1c2d3e-0000-0000-0000-000000000000}";
-        assert_eq!(d(&format!(r"{g}\Windows")), (Category::System, SYS));
-        assert_eq!(d(&format!(r"{g}\target")), (Category::Other, None));
+    fn rules_are_relative_to_the_mount() {
+        let dev = r"C:\dev\";
+        let at = |path: &str| {
+            classify_dir(&DirInput {
+                root: dev,
+                path,
+                flags: DirFlags::default(),
+                parent_flags: DirFlags::default(),
+            })
+        };
         assert_eq!(
-            d(&format!(r"{g}\proj\target")),
-            (Category::BuildOutput, SAFE)
+            at(r"C:\dev\Windows"),
+            (Category::System, SYS),
+            "that volume's root"
+        );
+        assert_eq!(
+            at(r"C:\dev\Users\me\Downloads"),
+            (Category::Downloads, CHECK)
+        );
+        let g = r"\\?\Volume{0b1c2d3e-0000-0000-0000-000000000000}\";
+        assert_eq!(
+            classify_dir(&DirInput {
+                root: g,
+                path: &format!(r"{g}Windows"),
+                flags: DirFlags::default(),
+                parent_flags: DirFlags::default(),
+            }),
+            (Category::System, SYS)
+        );
+        assert_eq!(
+            classify_file(g, &format!(r"{g}pagefile.sys"), 0, NOW),
+            (Category::System, SYS)
         );
     }
 }
