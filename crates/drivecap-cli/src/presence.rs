@@ -10,6 +10,7 @@
 //! detected; full-screen apps and presentation mode are.
 
 use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -17,14 +18,34 @@ use windows::Win32::UI::Shell::{
     QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
     QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsZoomed};
 
 /// The OS queries behind the presenting bit.
 pub trait PresenceSource {
     /// Raw `QUERY_USER_NOTIFICATION_STATE`; `None` when the query fails.
     fn notification_state(&self) -> Option<i32>;
-    /// The foreground window covers its whole monitor.
-    fn foreground_fills_monitor(&self) -> bool;
+    /// Geometry of the foreground window; `None` when there is none or a
+    /// query fails.
+    fn foreground(&self) -> Option<Foreground>;
+}
+
+/// The foreground window as [`fills_monitor`] judges it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Foreground {
+    /// Visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`, without the invisible
+    /// resize borders), else the window rect.
+    pub frame: RECT,
+    /// Its monitor's full rect (`rcMonitor`).
+    pub monitor: RECT,
+    /// Maximized (`IsZoomed`): never full-screen, whatever its size.
+    pub maximized: bool,
+}
+
+/// A true full-screen window: not maximized, visible frame exactly the
+/// monitor. A maximized window with an auto-hidden taskbar can match the
+/// monitor too, which is why maximized is rejected outright.
+pub fn fills_monitor(fg: &Foreground) -> bool {
+    !fg.maximized && fg.frame == fg.monitor
 }
 
 /// Production [`PresenceSource`].
@@ -42,16 +63,25 @@ impl PresenceSource for Win32Presence {
         }
     }
 
-    fn foreground_fills_monitor(&self) -> bool {
+    fn foreground(&self) -> Option<Foreground> {
         // SAFETY: no pointers; a null result is handled below.
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_invalid() {
-            return false;
+            return None;
         }
-        let mut win = RECT::default();
-        // SAFETY: `fg` is a window handle; `win` is a valid out pointer.
-        if unsafe { GetWindowRect(fg, &mut win) }.is_err() {
-            return false;
+        let mut frame = RECT::default();
+        // SAFETY: `frame` is a valid out buffer of the size passed.
+        let dwm = unsafe {
+            DwmGetWindowAttribute(
+                fg,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut frame).cast(),
+                size_of::<RECT>() as u32,
+            )
+        };
+        // SAFETY: `fg` is a window handle; `frame` is a valid out pointer.
+        if dwm.is_err() && unsafe { GetWindowRect(fg, &mut frame) }.is_err() {
+            return None;
         }
         // SAFETY: any window handle; NEAREST always returns a monitor.
         let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
@@ -61,15 +91,15 @@ impl PresenceSource for Win32Presence {
         };
         // SAFETY: `mi.cbSize` is set; `mi` outlives the call.
         if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-            return false;
+            return None;
         }
-        covers(&win, &mi.rcMonitor)
+        Some(Foreground {
+            frame,
+            monitor: mi.rcMonitor,
+            // SAFETY: `fg` is a window handle.
+            maximized: unsafe { IsZoomed(fg) }.as_bool(),
+        })
     }
-}
-
-/// `win` covers all of `mon`.
-fn covers(win: &RECT, mon: &RECT) -> bool {
-    win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
 }
 
 /// One poll: the bit and the raw state it came from.
@@ -82,13 +112,13 @@ pub struct PresenceSample {
 
 /// Presenting: a full-screen app (`QUNS_BUSY`), a full-screen Direct3D
 /// app, presentation mode, or a Store app (`QUNS_APP`) — the last only when
-/// the foreground window really fills its monitor, since Windows also
-/// reports it for windowed packaged apps.
+/// the foreground window is truly full-screen ([`fills_monitor`]), since
+/// Windows also reports it for windowed and maximized packaged apps.
 pub fn is_presenting(state: i32, src: &dyn PresenceSource) -> bool {
     match state {
         s if s == QUNS_BUSY.0 || s == QUNS_RUNNING_D3D_FULL_SCREEN.0 => true,
         s if s == QUNS_PRESENTATION_MODE.0 => true,
-        s if s == QUNS_APP.0 => src.foreground_fills_monitor(),
+        s if s == QUNS_APP.0 => src.foreground().is_some_and(|fg| fills_monitor(&fg)),
         _ => false,
     }
 }
@@ -147,14 +177,14 @@ impl PresenceLog {
 
 #[cfg(test)]
 pub mod test_mocks {
-    use super::PresenceSource;
+    use super::{Foreground, PresenceSource};
     use std::cell::Cell;
 
     /// Fixed answers; counts notification-state queries.
     #[derive(Default)]
     pub struct MockPresence {
         pub state: Option<i32>,
-        pub fills_monitor: bool,
+        pub foreground: Option<Foreground>,
         pub queries: Cell<usize>,
     }
 
@@ -163,8 +193,8 @@ pub mod test_mocks {
             self.queries.set(self.queries.get() + 1);
             self.state
         }
-        fn foreground_fills_monitor(&self) -> bool {
-            self.fills_monitor
+        fn foreground(&self) -> Option<Foreground> {
+            self.foreground
         }
     }
 }
@@ -174,10 +204,31 @@ mod tests {
     use super::test_mocks::MockPresence;
     use super::*;
 
-    fn src(state: i32, fills_monitor: bool) -> MockPresence {
+    const MON: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    fn fg(frame: RECT, maximized: bool) -> Foreground {
+        Foreground {
+            frame,
+            monitor: MON,
+            maximized,
+        }
+    }
+
+    /// `full_screen`: a true full-screen foreground window, else a window.
+    fn src(state: i32, full_screen: bool) -> MockPresence {
+        let frame = if full_screen {
+            MON
+        } else {
+            RECT { right: 900, ..MON }
+        };
         MockPresence {
             state: Some(state),
-            fills_monitor,
+            foreground: Some(fg(frame, false)),
             ..MockPresence::default()
         }
     }
@@ -229,16 +280,31 @@ mod tests {
     }
 
     #[test]
-    fn covers_needs_the_whole_monitor() {
-        let mon = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
+    fn fills_monitor_needs_the_exact_monitor_rect() {
+        assert!(fills_monitor(&fg(MON, false)));
+        assert!(!fills_monitor(&fg(RECT { right: 1919, ..MON }, false)));
+        let oversized = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1088,
         };
-        assert!(covers(&mon, &mon));
-        let windowed = RECT { right: 1900, ..mon };
-        assert!(!covers(&windowed, &mon));
+        assert!(
+            !fills_monitor(&fg(oversized, false)),
+            "window rect with borders"
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_is_never_full_screen() {
+        // Auto-hidden taskbar: the maximized frame equals the monitor.
+        assert!(!fills_monitor(&fg(MON, true)));
+        let maximized_store_app = MockPresence {
+            state: Some(QUNS_APP.0),
+            foreground: Some(fg(MON, true)),
+            ..MockPresence::default()
+        };
+        assert!(!poll(&maximized_store_app, true).presenting);
     }
 
     #[test]
@@ -269,9 +335,9 @@ mod tests {
     fn win32_presence_answers() {
         let s = poll(&Win32Presence, true);
         eprintln!(
-            "state {:?}, foreground fills monitor {}: presenting={}",
+            "state {:?}, foreground {:?}: presenting={}",
             s.state,
-            Win32Presence.foreground_fills_monitor(),
+            Win32Presence.foreground(),
             s.presenting
         );
     }
