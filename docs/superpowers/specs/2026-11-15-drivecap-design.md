@@ -57,7 +57,9 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 ### Snooze (decided)
 
 - Per-row and snooze-all; duration choice 10 min / 1 h / Next threshold (default 10 min; UI name for "until the next level").
-- **Break-through:** a new level crossing, or entering dire, clears that volume's snooze.
+- **Snooze holds** (replaces the v1 break-through rule): a timed snooze (10 min / 1 h) is not cleared by a new crossing or by entering dire; it ends only when its time runs out or the user wakes it. A crossing or dire entry during it is held and, if it still applies when the snooze ends, shows the card once (as a crossing). "Next threshold" still ends at the next crossing — that is its meaning. Snooze-all silences everything, unreachable drops included. The all-snoozed title is plain "Snoozed". (User, 2026-11-16.)
+- **`direBreaksSnooze`** (default false): a volume entering dire wakes its manual snooze, but never while presenting. (User, 2026-11-16.)
+- **Quiet while presenting** (`quietWhenPresenting`, default true): `SHQueryUserNotificationState` reporting busy (full-screen app), D3D full screen, presentation mode or a full-screen Store app counts as presenting. While presenting the card never fades in, a visible card (pinned or dire included) fades out, and `direBreaksSnooze` does not apply; tray click / relaunch still shows it, and the tray tooltip notes the quiet state. When presenting ends, pins are restored and one catch-up show covers any crossing, dire entry or unreachable drop that still applies and is not snoozed. Windows 11 Do Not Disturb has no documented query and is not detected. (User, 2026-11-16.)
 - A dire volume **can** be snoozed, but **only for a timed duration — never "Next threshold"** (caps silence on a dire drive).
 - Snoozed surface does not fade in for periodic reminders.
 - Snooze-all (header Zz, or right-click/tray Snooze ▸ applied to all) hides the card immediately (fade out starts at once, no linger). Waking all does not hide. (User, 2026-11-15.)
@@ -79,7 +81,7 @@ Visual spec = **option 2a, stack card** in `docs/design/handoff/README.md` (toke
 
 | Handoff says | Drivecap does |
 |---|---|
-| Width 270 | Width 350: the header gained a fifth button (Pin, §4) and the check countdown (§4 Polling), and the longest title keeps its room |
+| Width 270 | Width 294: the header gained a fifth button (Pin, §4); the titles ("Disk space", "Snoozed") and the check countdown (§4 Polling) fit at 100 % |
 | "sibling of the exbar toolbar", toolbar font/grip | Standalone app; keep the look (it's a family resemblance), default font `DEFAULT_GUI_FONT` |
 | Enabled toggle in exbar's `+` menu; off by default | Installing drivecap is the opt-in. "Disable disk warnings" in settings popup/right-click becomes **Quit drivecap** (or pause — builder's call, mark it) |
 | `~/.exbar/config.json` | `~/.drivecap/config.json` |

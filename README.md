@@ -27,8 +27,12 @@ tight, and stays out of your way the rest of the time.
   stays on screen with a slow halo until you deal with it.
 - **No nagging.** A level you were already warned about stays quiet if
   free space wobbles around it. Snooze one drive or all of them for
-  10 minutes, an hour, or until the next threshold. A new crossing always
-  breaks through.
+  10 minutes, an hour, or until the next threshold. A timed snooze holds
+  until it runs out, even through a new crossing or a dire drive; anything
+  that happened meanwhile and still applies shows when it ends.
+- **Quiet while presenting.** While a full-screen app or presentation mode
+  is running, the card stays hidden (even a pinned one) and catches up
+  once you're done. The tray icon still shows the state.
 - **Never in the way.** The card never takes focus, and clicks pass
   through it while it's idle. Rest the cursor on it for a moment to
   interact, and drag it wherever you like. It remembers the spot on each
@@ -55,14 +59,14 @@ tight, and stays out of your way the rest of the time.
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-light.png">
-        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="533">
+        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="449">
       </picture>
       <br><sub>Expanded: every watched drive, worst first</sub>
     </td>
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-minimized-light.png">
-        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="525">
+        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="441">
       </picture>
       <br><sub>Minimized: only drives that need attention</sub>
     </td>
@@ -106,11 +110,11 @@ kept.
 
 | Where | What |
 |---|---|
-| Tray icon, left-click | Show the card with every drive. Click again to hide it (a pinned card stays). |
+| Tray icon, left-click | Show the card with every drive, even while presenting. Click again to hide it (a pinned card stays). |
 | Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch, including drives mounted in a folder such as `C:\dev`), Font…, Edit config.json, Quit drivecap |
 | Card header countdown (`42s`) | Time until the next free-space check. Click it to check every drive now. |
 | Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
-| Card header **Zz** | Snooze every drive that needs attention and hide the card. Click again to wake them. |
+| Card header **Zz** | Snooze every drive that needs attention and hide the card (the title reads "Snoozed"; unreachable shares stay quiet too). Click again to wake them. |
 | Card header ◐ | Idle opacity (how see-through the card is when you're not pointing at it) |
 | Card header ⚙ | Snooze length, font, edit config, quit |
 | Card header chevron | Switch between all drives and warned drives only |
@@ -148,6 +152,8 @@ drivecap keeps running on its previous settings and logs a warning.
   "snooze": "10min",                // "10min" | "1h" | "nextLevel" (next threshold)
   "mode": "expanded",               // "expanded" | "minimized"
   "pinned": false,                  // true = the card stays on screen (header pin)
+  "quietWhenPresenting": true,      // hide while a full-screen app / presentation runs
+  "direBreaksSnooze": false,        // true = a drive going dire wakes its snooze (not while presenting)
   "font": { "face": "Segoe UI", "pointSize": 9, "weight": 400 },
   "colors": { "light": { "warning": "#C77800" }, "dark": {} },
   "scalePct": 100,

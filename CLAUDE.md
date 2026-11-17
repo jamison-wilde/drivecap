@@ -33,6 +33,7 @@ drivecap/
 │       │   ├── position.rs             # Position store + work-area clamping — ~/.drivecap/position.json
 │       │   ├── volumes.rs              # Volume enumeration + local free-space query (FFI)
 │       │   ├── net_probe.rs            # Network free-space probe worker (3 s budget)
+│       │   ├── presence.rs             # "Presenting?" seam over SHQueryUserNotificationState (quiet while presenting)
 │       │   ├── controller.rs           # Pure app controller: events in, Effects out
 │       │   ├── polling.rs              # Pure per-volume collection: scan reconcile, poll schedule, snooze
 │       │   ├── raster.rs               # Pure raster helpers (premultiplied alpha, halo)
