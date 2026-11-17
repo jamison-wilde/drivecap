@@ -115,6 +115,23 @@ impl Quiet {
         self.push(id, Missed::DireBreak);
     }
 
+    /// A dire entry recorded while presenting still applies: a snoozed
+    /// drive's dire break (still snoozed and dire), or an awake drive's
+    /// dire entry (still dire). With `direBreaksSnooze` on this ends a
+    /// snooze-all window once presenting ends, as a live dire entry would.
+    pub(super) fn owes_dire_break(&self, vols: &Volumes, now: u64) -> bool {
+        self.missed.iter().any(|(id, missed)| {
+            let Some(a) = vols.get(id).map(|v| &v.alert) else {
+                return false;
+            };
+            match missed {
+                Missed::DireBreak => a.is_snoozed(now) && a.zone == Zone::Dire,
+                Missed::Held(h @ Held::EnteredDire) => !a.is_snoozed(now) && a.still_applies(*h),
+                _ => false,
+            }
+        })
+    }
+
     fn push(&mut self, id: &VolumeId, missed: Missed) {
         let entry = (id.clone(), missed);
         if !self.missed.contains(&entry) {

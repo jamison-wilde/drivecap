@@ -249,7 +249,7 @@ impl Controller {
     /// Applies one input and returns the effects it produces.
     pub fn handle(&mut self, input: Input, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
-        let was_silenced = self.silenced();
+        let (was_quiet, was_silenced) = (self.is_quiet(), self.silenced());
         match input {
             Input::Tick => self.tick(now, &mut fx),
             Input::VolumesScanned {
@@ -274,6 +274,15 @@ impl Controller {
                 fx.extend([Effect::Rescan, Effect::Relayout, Effect::UpdateTray]);
             }
             Input::Cmd(cmd) => self.command(cmd, now, &mut fx),
+        }
+        // Presenting ended with a dire entry from it still owed and
+        // direBreaksSnooze on: that breaks snooze-all, as it would have live.
+        if was_quiet
+            && !self.is_quiet()
+            && self.cfg.dire_breaks_snooze
+            && self.quiet.owes_dire_break(&self.vols, now)
+        {
+            self.quiet.all = None;
         }
         // Presenting and snooze-all both over (or the option switched
         // off): one catch-up for what still applies.

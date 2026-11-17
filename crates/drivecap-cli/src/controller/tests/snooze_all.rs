@@ -164,3 +164,43 @@ fn next_threshold_window_with_nothing_at_risk_is_capped_at_an_hour() {
     c.handle(Input::Tick, T0 + 3_600_000);
     assert!(!c.view(T0 + 3_600_000).snooze_all_active);
 }
+
+fn dire_breaks() -> Config {
+    Config {
+        dire_breaks_snooze: true,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn zz_then_dire_while_presenting_breaks_through_when_presenting_ends() {
+    let mut c = snoozed_all(dire_breaks());
+    c.handle(Input::Presenting(true), LATER);
+    sample(&mut c, 1.0, LATER); // C: was snoozed by Zz
+    c.handle(Input::Presenting(false), LATER + 1_000);
+    assert!(c.visibility().is_visible());
+    assert!(!c.visibility().click_through(), "dire pin");
+    assert!(!c.view(LATER + 1_000).snooze_all_active, "window closed");
+}
+
+#[test]
+fn zz_then_dire_on_a_drive_healthy_at_zz_breaks_through_when_presenting_ends() {
+    let mut c = snoozed_all(dire_breaks());
+    c.handle(Input::Presenting(true), LATER);
+    sample_d(&mut c, 1.0, LATER);
+    c.handle(Input::Presenting(false), LATER + 1_000);
+    assert!(c.visibility().is_visible());
+    assert!(!c.visibility().click_through(), "dire pin");
+    assert!(!c.view(LATER + 1_000).snooze_all_active, "window closed");
+}
+
+#[test]
+fn zz_then_dire_while_presenting_stays_quiet_with_the_option_off() {
+    let mut c = snoozed_all(Config::default());
+    c.handle(Input::Presenting(true), LATER);
+    sample_d(&mut c, 1.0, LATER);
+    c.handle(Input::Presenting(false), LATER + 1_000);
+    tick_through(&mut c, LATER + 1_000, LATER + 2_000);
+    assert!(!c.visibility().is_visible());
+    assert!(c.view(LATER + 2_000).snooze_all_active);
+}
