@@ -6,7 +6,10 @@
 //!
 //! - **Polling:** each watched volume carries a `next_poll_at`; `Tick`
 //!   emits [`Effect::PollLocal`] / [`Effect::PollNetwork`] for due ones and
-//!   a `Sample` reschedules on the volume's zone cadence.
+//!   a `Sample` reschedules on the volume's zone cadence. While the card
+//!   shows, the header counts down to the soonest one; [`Command::CheckNow`]
+//!   makes every volume due at once. The countdown is part of the view, so
+//!   the 1 s tick redraws exactly when its text changes.
 //! - **Showing:** any crossing, dire entry, reminder or unreachable drop
 //!   shows the card, and every warning volume's reminder is pushed a full
 //!   interval out so a reminder never trails a showing.
@@ -23,7 +26,7 @@
 
 use crate::alerts::{AlertEvent, Sample, Zone};
 use crate::config::{Config, FontSpec, Mode, SnoozeChoice, VolumeId};
-use crate::model::{Dot, RowInput, SurfaceView, build_view, format_free};
+use crate::model::{Dot, RowInput, SurfaceView, build_view, format_countdown, format_free};
 use crate::polling::Volumes;
 use crate::visibility::{Phase, ShowReason, Visibility};
 use crate::volumes::{RawVolume, VolumeInfo, VolumeKind};
@@ -48,6 +51,9 @@ pub enum Command {
     SnoozeAll,
     /// Header pin: keep the card on screen until unpinned (persisted).
     TogglePin,
+    /// Header countdown: poll every watched volume now (local polls and
+    /// network probes), then resume the normal schedule.
+    CheckNow,
     SnoozeWith(SnoozeTarget, SnoozeChoice),
     ToggleMode,
     SetSnoozeChoice(SnoozeChoice),
@@ -211,6 +217,7 @@ impl Controller {
                 rows: Vec::new(),
                 halo: false,
                 mode: Mode::Expanded,
+                countdown: None,
             },
             last_alpha: 0,
             last_click_through: true,
@@ -282,6 +289,13 @@ impl Controller {
             &self.cfg.timings,
         );
         view.pinned = self.cfg.pinned;
+        // Only while visible: a hidden card must not redraw every second.
+        if self.vis.is_visible() {
+            view.countdown = self
+                .vols
+                .next_due()
+                .map(|t| format_countdown(t.saturating_sub(now)));
+        }
         view
     }
 
@@ -350,13 +364,7 @@ impl Controller {
     }
 
     fn tick(&mut self, now: u64, fx: &mut Vec<Effect>) {
-        for info in self.vols.take_due(&self.cfg, now) {
-            let (id, root) = (info.id, info.root);
-            fx.push(match info.kind {
-                VolumeKind::Local => Effect::PollLocal { id, root },
-                VolumeKind::Network => Effect::PollNetwork { id, root },
-            });
-        }
+        self.poll_due(now, fx);
         let events = self.vols.tick_alerts(&self.cfg.timings, now);
         for ev in events {
             self.on_event(ev, now);
@@ -366,6 +374,18 @@ impl Controller {
             // Also stamped here so a slow scan is not re-requested every tick.
             self.last_rescan = now;
             fx.push(Effect::Rescan);
+        }
+    }
+
+    /// Emits a poll for every due volume (each is provisionally
+    /// rescheduled by [`Volumes::take_due`]).
+    fn poll_due(&mut self, now: u64, fx: &mut Vec<Effect>) {
+        for info in self.vols.take_due(&self.cfg, now) {
+            let (id, root) = (info.id, info.root);
+            fx.push(match info.kind {
+                VolumeKind::Local => Effect::PollLocal { id, root },
+                VolumeKind::Network => Effect::PollNetwork { id, root },
+            });
         }
     }
 
@@ -453,6 +473,10 @@ impl Controller {
             Command::TogglePin => {
                 self.cfg.pinned = !self.cfg.pinned;
                 fx.extend([Effect::SaveConfig, Effect::Redraw]);
+            }
+            Command::CheckNow => {
+                self.vols.check_all_now(now);
+                self.poll_due(now, fx);
             }
             Command::SnoozeWith(SnoozeTarget::All, choice) => {
                 self.vols.snooze_all(choice, now);

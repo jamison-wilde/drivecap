@@ -91,6 +91,8 @@ pub enum Hit {
     /// Header area that is not a button (title included): drags.
     HeaderEmpty,
     Button(HeaderButton),
+    /// The header countdown: click to check every volume now.
+    Countdown,
     RowSnooze(usize),
     Row(usize),
     /// Halo margin or outside the window.
@@ -108,6 +110,9 @@ pub struct CardLayout {
     pub dot: Rect,
     /// Title text box (full header height; width clipped to the space left).
     pub title: Rect,
+    /// Countdown pill right after the title (text plus padding, button
+    /// height); zero width when the view has no countdown.
+    pub countdown: Rect,
     pub buttons: [(HeaderButton, Rect); 5],
     pub rows: Vec<RowLayout>,
 }
@@ -128,9 +133,10 @@ pub struct RowLayout {
 /// Transparent margin around the card for the dire halo (logical px).
 pub const HALO_MARGIN: i32 = 8;
 
-/// 270 in the handoff, plus one header button and gap for Pin, so the
-/// title keeps its room ("Snoozed · next level" fits at 100 %).
-const CARD_W: i32 = 294;
+/// 270 in the handoff, plus one header button and gap for Pin, plus room
+/// for the countdown pill, so the longest title ("Snoozed · next
+/// threshold") and a `59m` countdown fit untruncated at 100 %.
+const CARD_W: i32 = 350;
 const HEADER_H: i32 = 28;
 const HEADER_PAD_L: i32 = 9;
 const HEADER_PAD_R: i32 = 3;
@@ -140,6 +146,9 @@ const DOT: i32 = 8;
 const HEADER_GAP: i32 = 6;
 const BUTTON: i32 = 22;
 const BUTTON_GAP: i32 = 2;
+/// Title → countdown pill gap, and the pill's horizontal text padding.
+const COUNTDOWN_GAP: i32 = 4;
+const COUNTDOWN_PAD: i32 = 4;
 /// 1 border + 4 top + 20 line 1 + 3 gap + 3 bar + 8 bottom.
 const ROW_H: i32 = 39;
 const LINE1_TOP: i32 = 5;
@@ -187,11 +196,18 @@ pub fn compute(view: &SurfaceView, m: &Metrics, tm: &dyn TextMeasure) -> CardLay
     });
 
     let title_x = dot.right() + m.px(HEADER_GAP);
-    let title_room = (buttons[0].1.x - m.px(HEADER_GAP) - title_x).max(0);
+    let room = (buttons[0].1.x - m.px(HEADER_GAP) - title_x).max(0);
+    // The countdown keeps its full width; the title gets what is left.
+    let pill_w = view.countdown.as_deref().map_or(0, |t| {
+        (tm.width(t, TextStyle::Small) + 2 * m.px(COUNTDOWN_PAD)).min(room)
+    });
+    let pill_gap = if pill_w > 0 { m.px(COUNTDOWN_GAP) } else { 0 };
+    let title_room = (room - pill_w - pill_gap).max(0);
     let title_w = tm
         .width(&view.title, TextStyle::BodySemibold)
         .min(title_room);
     let title = Rect::new(title_x, header.y, title_w.max(0), header.h);
+    let countdown = centred(pill_w, m.px(BUTTON), title.right() + pill_gap);
 
     let value_w = view
         .rows
@@ -216,6 +232,7 @@ pub fn compute(view: &SurfaceView, m: &Metrics, tm: &dyn TextMeasure) -> CardLay
         grip,
         dot,
         title,
+        countdown,
         buttons,
         rows,
     }
@@ -260,6 +277,9 @@ pub fn hit_test(l: &CardLayout, x: i32, y: i32) -> Hit {
     }
     if let Some((b, _)) = l.buttons.iter().find(|(_, r)| r.contains(x, y)) {
         return Hit::Button(*b);
+    }
+    if l.countdown.contains(x, y) {
+        return Hit::Countdown;
     }
     if l.grip.contains(x, y) {
         return Hit::Grip;
@@ -342,6 +362,7 @@ mod tests {
             rows,
             halo: false,
             mode: Mode::Expanded,
+            countdown: None,
         }
     }
 
@@ -370,13 +391,13 @@ mod tests {
     }
 
     #[test]
-    fn card_width_294_at_100pct() {
-        assert_eq!(lay(&three_rows(), 100).card.w, 294);
+    fn card_width_350_at_100pct() {
+        assert_eq!(lay(&three_rows(), 100).card.w, 350);
     }
 
     #[test]
     fn card_width_scales_150pct() {
-        assert_eq!(lay(&three_rows(), 150).card.w, 441);
+        assert_eq!(lay(&three_rows(), 150).card.w, 525);
     }
 
     #[test]
@@ -403,18 +424,18 @@ mod tests {
     fn row_internals_at_100pct() {
         let l = lay(&three_rows(), 100);
         let r = l.rows[1];
-        assert_eq!(r.row, Rect::new(8, 8 + 28 + 39, 294, 39));
+        assert_eq!(r.row, Rect::new(8, 8 + 28 + 39, 350, 39));
         assert_eq!(r.letter, Rect::new(18, r.row.y + 5, 24, 20));
         assert_eq!(r.label.x, 18 + 24 + 6);
-        assert_eq!(r.snooze, Rect::new(8 + 294 - 6 - 20, r.row.y + 5, 20, 20));
-        assert_eq!(r.bar, Rect::new(18, r.row.y + 28, 294 - 10 - 6 - 4, 3));
+        assert_eq!(r.snooze, Rect::new(8 + 350 - 6 - 20, r.row.y + 5, 20, 20));
+        assert_eq!(r.bar, Rect::new(18, r.row.y + 28, 350 - 10 - 6 - 4, 3));
         assert_eq!(r.bar.bottom() + 8, r.row.bottom());
     }
 
     #[test]
     fn header_left_items() {
         let l = lay(&three_rows(), 100);
-        assert_eq!(l.header, Rect::new(8, 8, 294, 28));
+        assert_eq!(l.header, Rect::new(8, 8, 350, 28));
         assert_eq!(l.grip, Rect::new(8 + 9, 8 + 8, 6, 12));
         assert_eq!(l.dot, Rect::new(l.grip.right() + 6, 8 + 10, 8, 8));
         assert_eq!(l.title.x, l.dot.right() + 6);
@@ -513,10 +534,48 @@ mod tests {
     }
 
     #[test]
-    fn title_room_kept_at_132_with_five_buttons() {
+    fn title_room_kept_at_188_with_five_buttons() {
         let mut v = three_rows();
         v.title = "x".repeat(200);
-        assert_eq!(lay(&v, 100).title.w, 132);
+        assert_eq!(lay(&v, 100).title.w, 188);
+    }
+
+    fn with_countdown(title: &str, countdown: &str) -> SurfaceView {
+        let mut v = three_rows();
+        v.title = title.into();
+        v.countdown = Some(countdown.into());
+        v
+    }
+
+    #[test]
+    fn countdown_pill_follows_the_title() {
+        let l = lay(&with_countdown("Disk space", "42s"), 100);
+        assert_eq!(l.countdown.x, l.title.right() + 4);
+        assert_eq!(l.countdown.w, 7 * 3 + 2 * 4);
+        assert_eq!((l.countdown.y, l.countdown.h), (l.header.y + 3, 22));
+    }
+
+    #[test]
+    fn no_countdown_draws_no_pill() {
+        let l = lay(&three_rows(), 100);
+        assert_eq!(l.countdown.w, 0);
+        assert_eq!(l.title.w, 7 * "Disk space".len() as i32);
+    }
+
+    #[test]
+    fn long_title_yields_to_the_countdown() {
+        let l = lay(&with_countdown(&"x".repeat(200), "59m"), 100);
+        assert_eq!(l.countdown.w, 7 * 3 + 2 * 4);
+        assert_eq!(l.countdown.right() + 6, btn(&l, HeaderButton::Pin).x);
+        assert_eq!(l.title.right() + 4, l.countdown.x);
+    }
+
+    #[test]
+    fn countdown_is_its_own_hit_target() {
+        let l = lay(&with_countdown("Disk space", "42s"), 100);
+        let c = l.countdown;
+        assert_eq!(hit_test(&l, c.x + c.w / 2, c.y + c.h / 2), Hit::Countdown);
+        assert_eq!(hit_test(&l, l.title.x + 2, c.y + 5), Hit::HeaderEmpty);
     }
 
     #[test]

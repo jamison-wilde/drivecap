@@ -29,6 +29,7 @@ pub(super) fn click_command(down: Hit, up: Hit) -> Option<Command> {
         Hit::Button(HeaderButton::Opacity) => Some(Command::OpenOpacityPopup),
         Hit::Button(HeaderButton::Settings) => Some(Command::OpenSettingsPopup),
         Hit::Button(HeaderButton::Chevron) => Some(Command::ToggleMode),
+        Hit::Countdown => Some(Command::CheckNow),
         Hit::RowSnooze(i) => Some(Command::SnoozeRow(i)),
         Hit::Grip | Hit::HeaderEmpty | Hit::Row(_) | Hit::Outside => None,
     }
@@ -182,6 +183,7 @@ mod tests {
             rows: Vec::new(),
             halo: false,
             mode: Mode::Minimized,
+            countdown: Some("42s".into()),
         };
         compute(&view, &Metrics::new(96, 100), &Fixed)
     }
@@ -226,6 +228,24 @@ mod tests {
             Some(Command::OpenSettingsPopup)
         );
         assert_eq!(click(HeaderButton::Chevron), Some(Command::ToggleMode));
+    }
+
+    #[test]
+    fn countdown_click_checks_every_volume_now() {
+        assert_eq!(
+            click_command(Hit::Countdown, Hit::Countdown),
+            Some(Command::CheckNow)
+        );
+        assert_eq!(click_command(Hit::Countdown, Hit::HeaderEmpty), None);
+    }
+
+    #[test]
+    fn countdown_hovers_like_a_button_and_does_not_drag() {
+        let l = header_only();
+        let at = Some((l.countdown.x + 1, l.countdown.y + 1));
+        assert_eq!(hover_for(at, &l, true), Some(Hit::Countdown));
+        assert_eq!(hover_for(at, &l, false), None);
+        assert!(!starts_drag(Hit::Countdown));
     }
 
     #[test]

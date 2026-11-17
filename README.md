@@ -53,14 +53,14 @@ tight, and stays out of your way the rest of the time.
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-light.png">
-        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="456">
+        <img src="docs/images/card-dark.png" alt="Expanded card: dire, warning, snoozed, healthy and unreachable drives" width="533">
       </picture>
       <br><sub>Expanded: every watched drive, worst first</sub>
     </td>
     <td align="center">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="docs/images/card-minimized-light.png">
-        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="448">
+        <img src="docs/images/card-minimized-dark.png" alt="Minimized card with one warning drive" width="525">
       </picture>
       <br><sub>Minimized: only drives that need attention</sub>
     </td>
@@ -106,6 +106,7 @@ kept.
 |---|---|
 | Tray icon, left-click | Show the card with every drive. Click again to hide it (a pinned card stays). |
 | Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch), Font…, Edit config.json, Quit drivecap |
+| Card header countdown (`42s`) | Time until the next free-space check. Click it to check every drive now. |
 | Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
 | Card header **Zz** | Snooze every drive that needs attention and hide the card. Click again to wake them. |
 | Card header ◐ | Idle opacity (how see-through the card is when you're not pointing at it) |

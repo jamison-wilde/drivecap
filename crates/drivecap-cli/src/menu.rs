@@ -396,6 +396,7 @@ mod tests {
             rows,
             halo: false,
             mode: Mode::Expanded,
+            countdown: None,
         }
     }
 

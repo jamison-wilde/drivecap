@@ -102,6 +102,18 @@ impl Ctx<'_> {
         self.button_look(hovered, inverted, self.pal.surface, self.pal.text)
     }
 
+    /// Countdown pill: hover fill like a button, muted text that turns
+    /// full-strength while hovered (it is clickable).
+    fn countdown_look(&self) -> ButtonLook {
+        let hovered = self.hover == Some(Hit::Countdown);
+        let text = if hovered {
+            self.pal.text
+        } else {
+            self.pal.muted
+        };
+        self.button_look(hovered, false, self.pal.surface, text)
+    }
+
     fn row_snooze_look(&self, i: usize, rv: &RowView) -> ButtonLook {
         let c = row_colors(rv.state, self.pal);
         let hovered = self.hover == Some(Hit::RowSnooze(i));
@@ -162,6 +174,12 @@ fn fill_header(buf: &mut [u32], w: i32, h: i32, l: &CardLayout, cx: &Ctx) {
             raster::fill_rounded(buf, w, h, r, m.px(BUTTON_RADIUS) as f32, c);
         }
     }
+    if l.countdown.w > 0
+        && let Some(c) = cx.countdown_look().fill
+    {
+        let radius = m.px(BUTTON_RADIUS) as f32;
+        raster::fill_rounded(buf, w, h, &l.countdown, radius, c);
+    }
 }
 
 /// Pass 1, one row: background, top border, Zz fill, runway bar.
@@ -218,12 +236,17 @@ fn fill_bar(buf: &mut [u32], w: i32, h: i32, bar: &Rect, rv: &RowView, bg: Rgb, 
     }
 }
 
-/// Pass 2, header: title and the five button glyphs.
+/// Pass 2, header: title, countdown and the five button glyphs.
 fn draw_header_text(hdc: HDC, l: &CardLayout, cx: &Ctx) {
     let f = cx.fonts;
     let title_font = f.get(TextStyle::BodySemibold);
     let flags = DT_LEFT | DT_END_ELLIPSIS;
     text(hdc, &cx.view.title, l.title, title_font, cx.pal.text, flags);
+    if let (Some(t), true) = (cx.view.countdown.as_deref(), l.countdown.w > 0) {
+        let small = f.get(TextStyle::Small);
+        let look = cx.countdown_look();
+        text(hdc, t, l.countdown, small, look.glyph, DT_CENTER);
+    }
     for (b, r) in l.buttons {
         let look = cx.header_look(b);
         match b {
@@ -578,6 +601,7 @@ mod tests {
             ],
             halo: true,
             mode: Mode::Expanded,
+            countdown: Some("42s".into()),
         }
     }
 
@@ -729,6 +753,38 @@ mod tests {
                 .count();
             assert!(inked > 20, "pinned={pinned}: {inked} glyph pixels");
         }
+    }
+
+    #[test]
+    fn longest_title_and_countdown_fit_untruncated_at_100pct() {
+        let m = Metrics::new(96, 100);
+        let fonts = Fonts::new(None, &m).unwrap();
+        let tm = GdiMeasure::new(&fonts).unwrap();
+        let title = format!("Snoozed · {}", SnoozeChoice::NextLevel.label());
+        let view = SurfaceView {
+            title: title.clone(),
+            countdown: Some("59m".into()),
+            ..sample_view()
+        };
+        let l = layout::compute(&view, &m, &tm);
+        assert_eq!(l.title.w, tm.width(&title, TextStyle::BodySemibold));
+        assert_eq!(l.countdown.w, tm.width("59m", TextStyle::Small) + 2 * 4);
+    }
+
+    #[test]
+    fn hovered_countdown_gets_the_hover_fill() {
+        let m = Metrics::new(96, 100);
+        let fonts = Fonts::new(None, &m).unwrap();
+        let view = sample_view();
+        let layout = layout::compute(&view, &m, &GdiMeasure::new(&fonts).unwrap());
+        let pal = Palette::new(false, &ColorOverrides::default());
+        let mut p = Painter::new().unwrap();
+        let hover = Some(Hit::Countdown);
+        p.draw(&layout, &view, &pal, &fonts, &m, hover, None, None, true)
+            .unwrap();
+        let c = layout.countdown;
+        let hovered = pal.flat(pal.hover, pal.surface);
+        assert_eq!(p.pixel(c.x + 2, c.y + 2), opaque(hovered));
     }
 
     #[test]

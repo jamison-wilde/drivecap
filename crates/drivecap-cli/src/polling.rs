@@ -71,6 +71,20 @@ impl Volumes {
         }
     }
 
+    /// Header "check now": every volume is due at `now`, so the next
+    /// [`take_due`](Self::take_due) polls them all.
+    pub fn check_all_now(&mut self, now: u64) {
+        for v in self.map.values_mut() {
+            v.next_poll_at = now;
+        }
+    }
+
+    /// Unix ms of the soonest scheduled poll (local or network), or `None`
+    /// with no volumes. Drives the header countdown.
+    pub fn next_due(&self) -> Option<u64> {
+        self.map.values().map(|v| v.next_poll_at).min()
+    }
+
     /// Volumes in id order.
     pub fn iter(&self) -> impl Iterator<Item = &VolState> {
         self.map.values()
@@ -278,5 +292,37 @@ mod tests {
         assert!(v.any_awake_dire(T0));
         v.toggle_snooze(&vid("a"), SnoozeChoice::TenMin, T0);
         assert!(!v.any_awake_dire(T0));
+    }
+    fn net_info(id: &str) -> VolumeInfo {
+        VolumeInfo {
+            kind: VolumeKind::Network,
+            root: id.into(),
+            letter: String::new(),
+            ..info(id, "")
+        }
+    }
+
+    #[test]
+    fn next_due_is_the_soonest_poll_across_local_and_network() {
+        let cfg = Config::default();
+        let mut v = Volumes::default();
+        v.reconcile(vec![info("a", "C:"), net_info(r"\\nas\b")], &cfg, T0);
+        v.observe(&vid("a"), Sample::Free(50 * GIB), &cfg, T0);
+        v.observe(&vid(r"\\nas\b"), Sample::Free(50 * GIB), &cfg, T0 - 30_000);
+        assert_eq!(v.next_due(), Some(T0 + 30_000));
+    }
+
+    #[test]
+    fn next_due_is_none_without_volumes() {
+        assert_eq!(Volumes::default().next_due(), None);
+    }
+
+    #[test]
+    fn check_all_now_makes_every_volume_due() {
+        let cfg = Config::default();
+        let mut v = scanned(&[("a", "C:"), ("b", "D:")]);
+        v.take_due(&cfg, T0);
+        v.check_all_now(T0 + 5);
+        assert_eq!(v.take_due(&cfg, T0 + 5).len(), 2);
     }
 }

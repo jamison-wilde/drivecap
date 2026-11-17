@@ -44,6 +44,7 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 - **Network folders** probe on a worker thread (pattern: exbar `reachability_probe.rs`, 3 s budget), never the UI thread — dead SMB shares block ~30 s.
 - **Verify during build:** the query should not spin up a parked HDD (NTFS answers from in-memory free-cluster count). Test with a parked spinning drive; if it does wake drives, add backoff for healthy HDDs only.
 - Log per-poll timing to the log file so dogfooding can tune the default.
+- **Countdown + check now:** while the card shows, the header counts down to the soonest scheduled check of any watched volume (`42s`, `3m`); clicking it polls every volume (local and network) at once. (User, 2026-11-16.)
 
 ### Volumes (decided)
 
@@ -77,7 +78,7 @@ Visual spec = **option 2a, stack card** in `docs/design/handoff/README.md` (toke
 
 | Handoff says | Drivecap does |
 |---|---|
-| Width 270 | Width 294: the header gained a fifth button (Pin, §4), and the title keeps its room |
+| Width 270 | Width 350: the header gained a fifth button (Pin, §4) and the check countdown (§4 Polling), and the longest title keeps its room |
 | "sibling of the exbar toolbar", toolbar font/grip | Standalone app; keep the look (it's a family resemblance), default font `DEFAULT_GUI_FONT` |
 | Enabled toggle in exbar's `+` menu; off by default | Installing drivecap is the opt-in. "Disable disk warnings" in settings popup/right-click becomes **Quit drivecap** (or pause — builder's call, mark it) |
 | `~/.exbar/config.json` | `~/.drivecap/config.json` |

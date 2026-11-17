@@ -68,6 +68,21 @@ pub struct SurfaceView {
     /// A non-snoozed volume is dire.
     pub halo: bool,
     pub mode: Mode,
+    /// Header countdown to the next scheduled check (`"42s"`, `"3m"`);
+    /// `None` hides it. Set by the controller, only while the card shows.
+    pub countdown: Option<String>,
+}
+
+/// Countdown text for `ms` until the next check: whole seconds rounded
+/// up below a minute (`"42s"`, never a premature `"0s"`), else whole
+/// minutes rounded down (`"3m"`), so it steps `"1m"` → `"59s"`.
+pub fn format_countdown(ms: u64) -> String {
+    let secs = ms.div_ceil(1000);
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m", secs / 60)
+    }
 }
 
 const MIB: f64 = (1u64 << 20) as f64;
@@ -213,6 +228,7 @@ pub fn build_view(
         rows,
         halo: worst == Some(Zone::Dire),
         mode,
+        countdown: None,
     }
 }
 
@@ -293,6 +309,17 @@ mod tests {
 
     fn gb(x: f64) -> u64 {
         (x * GIB as f64) as u64
+    }
+
+    #[test]
+    fn countdown_reads_seconds_under_a_minute_then_minutes() {
+        assert_eq!(format_countdown(0), "0s");
+        assert_eq!(format_countdown(41_200), "42s");
+        assert_eq!(format_countdown(59_000), "59s");
+        assert_eq!(format_countdown(59_001), "1m");
+        assert_eq!(format_countdown(119_000), "1m");
+        assert_eq!(format_countdown(180_000), "3m");
+        assert_eq!(format_countdown(3_599_000), "59m");
     }
 
     #[test]
