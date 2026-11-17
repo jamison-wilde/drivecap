@@ -373,6 +373,9 @@ impl Env for DemoEnv {
     fn start_helper(&self, _volume: &str) -> Result<RunStart, String> {
         Err("the demo has no helper".into())
     }
+    fn rerun_helper(&self) -> Result<RunStart, String> {
+        Err("the demo has no helper".into())
+    }
     fn supported(&self) -> Vec<VolumeChoice> {
         vec![VolumeChoice {
             id: DEMO_VOLUME.to_string(),

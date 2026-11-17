@@ -71,6 +71,13 @@ impl Env for Win32Env {
         self.launcher.run_snapshot().map_err(|e| e.to_string())
     }
 
+    fn rerun_helper(&self) -> Result<RunStart, String> {
+        if self.dev_store {
+            return Err("refresh is off for a --store-root store".into());
+        }
+        self.launcher.run_snapshot().map_err(|e| e.to_string())
+    }
+
     fn supported(&self) -> Vec<VolumeChoice> {
         ntfs_volumes()
             .into_iter()

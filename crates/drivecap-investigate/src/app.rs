@@ -284,7 +284,12 @@ impl App {
             Screen::Failed { message, log } => {
                 ui.label(RichText::new("Couldn't get a snapshot").size(16.0));
                 ui.label(RichText::new(message).color(t.warning));
-                ui.label(RichText::new(format!("Helper log: {log}")).color(t.secondary));
+                ui.label(
+                    RichText::new(format!(
+                        "Helper log (readable by administrators only): {log}"
+                    ))
+                    .color(t.secondary),
+                );
             }
             Screen::Ready => {}
         });

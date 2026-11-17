@@ -37,6 +37,8 @@ pub trait Env {
     fn helper_state(&self) -> HelperState;
     /// Write a request for `volume` and start the helper.
     fn start_helper(&self, volume: &str) -> Result<RunStart, String>;
+    /// Start the helper again, without a new request (one is queued).
+    fn rerun_helper(&self) -> Result<RunStart, String>;
     /// The volumes the helper snapshots.
     fn supported(&self) -> Vec<VolumeChoice>;
     /// Where an unsupported `volume` is mounted, for its message.
@@ -45,7 +47,7 @@ pub trait Env {
     fn live_free(&self, volume: &str) -> Option<u64>;
     /// Wall clock, Unix seconds.
     fn now_unix(&self) -> i64;
-    /// The helper's log, named in error states.
+    /// The helper's log, named in error states (administrators only).
     fn helper_log(&self) -> String;
 }
 
@@ -82,6 +84,10 @@ struct Watch {
     watch: RefreshWatch,
     since: Instant,
     fallback: Option<SnapMeta>,
+    /// The request was queued behind a helper already running: if that
+    /// run ends without this volume's snapshot (it was past its last
+    /// re-scan), start the helper once more (review M-4).
+    rerun_when_idle: bool,
 }
 
 /// Run until `cmds` disconnects, sending results through `out`.
@@ -193,15 +199,23 @@ impl Worker<'_> {
         match plan {
             Plan::Show { meta, note } => self.load(&meta, note),
             Plan::Refresh { start, fallback } => {
-                if start && let Err(e) = self.env.start_helper(&open.id) {
-                    log::warn!("investigate: refresh of {} failed: {e}", open.mount);
-                    self.fail(e, fallback);
-                    return;
-                }
+                let started = if start {
+                    match self.env.start_helper(&open.id) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            log::warn!("investigate: refresh of {} failed: {e}", open.mount);
+                            self.fail(e, fallback);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 self.watch = Some(Watch {
                     watch: RefreshWatch::new(metas),
                     since: Instant::now(),
                     fallback,
+                    rerun_when_idle: matches!(started, Some(RunStart::AlreadyRunning)),
                 });
             }
             Plan::Unsupported | Plan::HelperUnavailable(_) => {}
@@ -215,7 +229,7 @@ impl Worker<'_> {
         let metas = self.env.store().list(&open.id);
         let elapsed = u64::try_from(w.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         match w.watch.poll(&metas, elapsed) {
-            Poll::Waiting => {}
+            Poll::Waiting => self.rerun_if_idle(&open),
             Poll::Arrived(meta) => {
                 self.watch = None;
                 log::info!("investigate: new snapshot of {} arrived", open.mount);
@@ -223,9 +237,32 @@ impl Worker<'_> {
             }
             Poll::TimedOut => {
                 let fallback = self.watch.take().and_then(|w| w.fallback);
-                log::warn!("investigate: refresh of {} timed out", open.mount);
-                self.fail(timeout_message(), fallback);
+                let helper = self.env.helper_state();
+                let message = timeout_message(&helper);
+                log::warn!("investigate: refresh of {} failed: {message}", open.mount);
+                self.fail(message, fallback);
             }
+        }
+    }
+
+    /// A request queued behind a running helper: once that run has ended
+    /// with no new snapshot, start the helper once more for it.
+    fn rerun_if_idle(&mut self, open: &VolumeChoice) {
+        let Some(w) = self.watch.as_mut().filter(|w| w.rerun_when_idle) else {
+            return;
+        };
+        if self.env.helper_state() == HelperState::Running {
+            return;
+        }
+        w.rerun_when_idle = false;
+        log::info!(
+            "investigate: the running helper ended without {}; starting it again",
+            open.mount
+        );
+        if let Err(e) = self.env.rerun_helper() {
+            let fallback = self.watch.take().and_then(|w| w.fallback);
+            log::warn!("investigate: refresh of {} failed: {e}", open.mount);
+            self.fail(e, fallback);
         }
     }
 
@@ -310,8 +347,11 @@ mod tests {
     struct MockEnv {
         store: FlakyStore,
         helper: HelperState,
+        /// Once set, the helper's state from then on.
+        later: RefCell<Option<HelperState>>,
         start: Result<RunStart, String>,
         starts: RefCell<usize>,
+        reruns: RefCell<usize>,
     }
 
     impl MockEnv {
@@ -319,8 +359,10 @@ mod tests {
             MockEnv {
                 store: FlakyStore::default(),
                 helper: HelperState::Ready,
+                later: RefCell::new(None),
                 start: Ok(RunStart::Started { last_result: 0 }),
                 starts: RefCell::new(0),
+                reruns: RefCell::new(0),
             }
         }
     }
@@ -330,11 +372,18 @@ mod tests {
             &self.store
         }
         fn helper_state(&self) -> HelperState {
-            self.helper.clone()
+            self.later
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.helper.clone())
         }
         fn start_helper(&self, _: &str) -> Result<RunStart, String> {
             *self.starts.borrow_mut() += 1;
             self.start.clone()
+        }
+        fn rerun_helper(&self) -> Result<RunStart, String> {
+            *self.reruns.borrow_mut() += 1;
+            Ok(RunStart::Started { last_result: 0 })
         }
         fn supported(&self) -> Vec<VolumeChoice> {
             vec![VolumeChoice {
@@ -502,6 +551,82 @@ mod tests {
             !msgs
                 .iter()
                 .any(|m| matches!(m, Msg::Screen(Screen::Failed { .. })))
+        );
+    }
+
+    /// A worker driven by hand (no thread, no real poll interval).
+    fn worker<'a>(env: &'a MockEnv, out: &'a dyn Fn(Msg)) -> Worker<'a> {
+        Worker {
+            env,
+            out,
+            volumes: env.supported(),
+            open: None,
+            watch: None,
+        }
+    }
+
+    #[test]
+    fn a_refresh_behind_a_finishing_helper_asks_once_more() {
+        let mut env = MockEnv::new();
+        env.helper = HelperState::Running;
+        env.start = Ok(RunStart::AlreadyRunning);
+        let s = snap(NOW - 7_200, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        let out = |_: Msg| {};
+        let mut w = worker(&env, &out);
+        w.open(VOL, None);
+        assert_eq!(
+            *env.starts.borrow(),
+            1,
+            "request queued behind the running helper"
+        );
+        w.poll();
+        assert_eq!(*env.reruns.borrow(), 0, "still running: keep watching");
+        // It ended without a new snapshot of this drive: the request is
+        // still queued, so start one more run, once.
+        *env.later.borrow_mut() = Some(HelperState::Ready);
+        w.poll();
+        w.poll();
+        assert_eq!(*env.reruns.borrow(), 1);
+        assert_eq!(*env.starts.borrow(), 1, "no second request file");
+        assert!(w.watch.is_some(), "still watching for the snapshot");
+    }
+
+    #[test]
+    fn a_refresh_that_started_the_helper_never_reruns_it() {
+        let mut env = MockEnv::new();
+        let s = snap(NOW - 7_200, Reason::Daily, 900, &[("C:\\", None, 100)], &[]);
+        env.store.save(&s).unwrap();
+        env.helper = HelperState::Ready;
+        let out = |_: Msg| {};
+        let mut w = worker(&env, &out);
+        w.open(VOL, None);
+        w.poll();
+        assert_eq!(*env.reruns.borrow(), 0);
+    }
+
+    #[test]
+    fn a_timed_out_refresh_names_the_helpers_last_result_and_admin_only_log() {
+        let env = MockEnv::new();
+        let msgs = RefCell::new(Vec::new());
+        let out = |m: Msg| msgs.borrow_mut().push(m);
+        let mut w = worker(&env, &out);
+        w.open(VOL, None);
+        *env.later.borrow_mut() = Some(HelperState::LastFailed(1));
+        let since = Instant::now() - Duration::from_millis(crate::viewmodel::REFRESH_TIMEOUT_MS);
+        w.watch.as_mut().unwrap().since = since;
+        w.poll();
+        assert!(w.watch.is_none());
+        let failed = msgs.borrow().iter().find_map(|m| match m {
+            Msg::Screen(Screen::Failed { message, log }) => Some((message.clone(), log.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            failed,
+            Some((
+                "no new snapshot after 60 s; the helper's last run exited 0x00000001".into(),
+                r"C:\ProgramData\Drivecap\helper.log".into()
+            ))
         );
     }
 }

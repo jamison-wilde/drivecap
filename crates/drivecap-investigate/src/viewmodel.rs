@@ -230,6 +230,12 @@ fn refresh_or_fallback(newest: Option<&SnapMeta>, helper: &HelperState) -> Plan 
 
 /// Decide what Refresh does: wait for a new snapshot, or — when the newest
 /// is too young for the helper to take another — show that one.
+///
+/// Only the newest snapshot is judged, not the helper's per-volume
+/// attempt record (`attempts.json`, admin-only: the owner cannot read
+/// it). A volume whose snapshot just failed is therefore asked for again,
+/// the helper rate-limits it, and the refresh times out with
+/// [`timeout_message`] (review M-5, left as is).
 pub fn plan_refresh(metas: &[SnapMeta], now_unix: i64, helper: &HelperState) -> Plan {
     match newest(metas) {
         Some(n) if now_unix - n.taken_unix <= MIN_SNAPSHOT_INTERVAL_SECS => show(n.clone(), None),
@@ -315,9 +321,22 @@ pub fn screen_for(plan: &Plan, mount: &str) -> Screen {
     }
 }
 
-/// The text of a refresh that timed out.
-pub fn timeout_message() -> String {
-    format!("no new snapshot after {} s", REFRESH_TIMEOUT_MS / 1_000)
+/// The text of a refresh that timed out, with how the helper's last run
+/// ended (its task's last result, [`HelperState::from_last_result`]). Exit
+/// 0 also covers a volume the helper refused (too many records, over its
+/// memory budget) or rate-limited: the helper records no per-volume
+/// result the owner can read, and its log is for administrators only.
+pub fn timeout_message(helper: &HelperState) -> String {
+    let base = format!("no new snapshot after {} s", REFRESH_TIMEOUT_MS / 1_000);
+    let why = match helper {
+        HelperState::Ready => "the helper's last run finished without one for this drive".into(),
+        HelperState::Running => "the helper is still running".into(),
+        HelperState::LastFailed(code) => {
+            format!("the helper's last run exited {:#010x}", *code as u32)
+        }
+        other => other.problem().unwrap_or_default(),
+    };
+    format!("{base}; {why}")
 }
 
 #[cfg(test)]
@@ -548,5 +567,30 @@ mod tests {
         assert_eq!(w.poll(&before, REFRESH_TIMEOUT_MS), Poll::TimedOut);
         let first = RefreshWatch::new(&[]);
         assert_eq!(first.poll(&before, 10), Poll::Arrived(before[0].clone()));
+    }
+
+    #[test]
+    fn a_timed_out_refresh_says_how_the_helpers_last_run_ended() {
+        let t = |h: HelperState| timeout_message(&h);
+        assert_eq!(
+            t(HelperState::Ready),
+            "no new snapshot after 60 s; the helper's last run finished without one for this drive"
+        );
+        assert_eq!(
+            t(HelperState::Running),
+            "no new snapshot after 60 s; the helper is still running"
+        );
+        assert_eq!(
+            t(HelperState::LastFailed(0xC000_0005_u32 as i32)),
+            "no new snapshot after 60 s; the helper's last run exited 0xc0000005"
+        );
+        assert_eq!(
+            t(HelperState::StoreLockUnavailable),
+            "no new snapshot after 60 s; store lock unavailable \u{2014} repair the install"
+        );
+        assert_eq!(
+            t(HelperState::Unavailable("helper task not installed".into())),
+            "no new snapshot after 60 s; helper not available (helper task not installed)"
+        );
     }
 }
