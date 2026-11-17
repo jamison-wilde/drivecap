@@ -30,7 +30,7 @@ Everything the helper finds there is treated as hostile until it is checked on a
   - Read and delete by one handle: open with `FILE_FLAG_OPEN_REPARSE_POINT` and no write or delete share.
   - Reject a reparse point, a directory, link count ≠ 1, or > 4 KB.
   - Discard (delete unread) a request created more than 6 h ago: acting on it would label a later snapshot with a stale reason. The creation time is the user's to set, so this only ever drops the user's own request.
-  - After a pass, re-scan the queue for requests written meanwhile (the tray cannot start a second instance), up to 4 passes.
+  - After a pass, re-scan the queue for requests written meanwhile (the tray cannot start a second instance), up to 4 passes. The per-run limits hold across passes: at most 256 request files read in all, and each volume snapshotted at most once per run, whatever the clock says.
   - Read and validate from that handle (known NTFS volume GUIDs, ≤ 32 volumes, no unknown fields), then delete through it (`FileDispositionInfo`). File names are only an ordering hint.
   - The user owns the files it creates, so validate-then-reopen would be a time-of-check/time-of-use race.
 - **`requests\` SDDL:** `O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100002;;;<owner>)`. The owner gets add-file and synchronize, with no inheritance. `requests\` needs its own check with an explicit allowed mask per SID (as in the script's `Assert-Sd`): `STORE_POLICY` would reject the owner's expected add-file right.

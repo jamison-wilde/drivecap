@@ -12,9 +12,10 @@
 //! `owner.json` and wires the production seams.
 //!
 //! Limits on what an unelevated caller can make SYSTEM do: at most one
-//! snapshot per volume per run, none within [`MIN_SNAPSHOT_INTERVAL_SECS`]
-//! of the volume's last one, at most [`MAX_REQUESTS_PER_RUN`] request
-//! files read per run.
+//! snapshot per volume per run (whatever the clock says, across every
+//! re-scan pass), none within [`MIN_SNAPSHOT_INTERVAL_SECS`] of the
+//! volume's last one, at most [`MAX_REQUESTS_PER_RUN`] request files read
+//! per run (all passes together), at most [`MAX_REQUEST_PASSES`] passes.
 //!
 //! Cost, measured 2026-11-17 (optimised build, final live check): C:
 //! (550 GB, 3.72 M MFT records, 0 torn) in 5.9 s at a 169.9 MB peak
@@ -22,6 +23,7 @@
 //! 2.5 s at 66.3 MB, 183.02 of 183.03 GB (100.00 %). The ceiling accepted
 //! for C: is 250 MB.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use drivecap_snap::mft::{apply_fixups, parse_record};
@@ -77,10 +79,9 @@ pub struct NtfsVolume {
 
 /// Seam over `requests\` (ADR-0002).
 pub trait RequestQueue {
-    /// Take up to [`MAX_REQUESTS_PER_RUN`] request files, oldest first, as
-    /// `(file name, text or why it was refused)`. Each one read is gone
-    /// from the queue.
-    fn take(&self) -> Vec<(String, Result<String, String>)>;
+    /// Take up to `max` request files, oldest first, as `(file name, text
+    /// or why it was refused)`. Each one read is gone from the queue.
+    fn take(&self, max: usize) -> Vec<(String, Result<String, String>)>;
 }
 
 /// The store's owner (`owner.json`): whose profile and recycle bin stay
@@ -166,21 +167,28 @@ pub struct HelperOutcome {
 ///
 /// Requests written while a pass runs (the tray app cannot start a second
 /// instance meanwhile) are taken by a re-scan of the queue: up to
-/// [`MAX_REQUEST_PASSES`] passes, stopping at the first empty one. A
-/// volume already tried this run is then rate-limited as usual.
+/// [`MAX_REQUEST_PASSES`] passes, stopping at the first empty one or once
+/// [`MAX_REQUESTS_PER_RUN`] files were read. A volume already tried this
+/// run is skipped in later passes, even when a bad clock turns the
+/// interval limit off.
 pub fn run(
     store: &dyn SnapStore,
     src_for: &dyn Fn(&str) -> DrivecapResult<Box<dyn MftSource>>,
     env: &HelperEnv<'_>,
 ) -> HelperOutcome {
     let mut out = HelperOutcome::default();
+    let mut tried: HashSet<VolumeId> = HashSet::new();
     for _ in 0..MAX_REQUEST_PASSES {
         let seen = out.requests_accepted + out.requests_rejected;
-        let wanted = wanted_volumes(env, &mut out);
+        let budget = MAX_REQUESTS_PER_RUN.saturating_sub(seen);
+        if budget == 0 {
+            break;
+        }
+        let wanted = wanted_volumes(env, &mut out, budget);
         if out.requests_accepted + out.requests_rejected == seen {
             break;
         }
-        snapshot_pass(store, src_for, env, wanted, &mut out);
+        snapshot_pass(store, src_for, env, wanted, &mut tried, &mut out);
     }
     let now = (env.clock.now_unix_ms() / 1000) as i64;
     let pruned = store.prune(now);
@@ -191,16 +199,23 @@ pub fn run(
     out
 }
 
-/// One pass of [`run`]: snapshot each of `wanted` unless rate-limited.
+/// One pass of [`run`]: snapshot each of `wanted` unless already
+/// `tried` this run or rate-limited.
 fn snapshot_pass(
     store: &dyn SnapStore,
     src_for: &dyn Fn(&str) -> DrivecapResult<Box<dyn MftSource>>,
     env: &HelperEnv<'_>,
     wanted: Vec<(&NtfsVolume, Reason)>,
+    tried: &mut HashSet<VolumeId>,
     out: &mut HelperOutcome,
 ) {
     let now = (env.clock.now_unix_ms() / 1000) as i64;
     for (vol, reason) in wanted {
+        if !tried.insert(vol.id.clone()) {
+            log::info!("helper: {} was already tried this run; skipped", vol.id.0);
+            out.rate_limited.push(vol.id.clone());
+            continue;
+        }
         if recently_tried(store, env.attempts, &vol.id, now, env.min_interval_secs) {
             log::info!(
                 "helper: {} was tried under {} s ago; skipped",
@@ -249,10 +264,11 @@ fn snapshot_pass(
 fn wanted_volumes<'v>(
     env: &HelperEnv<'v>,
     out: &mut HelperOutcome,
+    max: usize,
 ) -> Vec<(&'v NtfsVolume, Reason)> {
     let known: Vec<VolumeId> = env.volumes.iter().map(|v| v.id.clone()).collect();
     let mut wanted: Vec<(&NtfsVolume, Reason)> = Vec::new();
-    for (name, body) in env.requests.take() {
+    for (name, body) in env.requests.take(max) {
         let req = body.and_then(|raw| validate_request(&raw, &known).map_err(|e| e.to_string()));
         let req = match req {
             Ok(r) => r,

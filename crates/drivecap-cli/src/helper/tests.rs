@@ -65,8 +65,10 @@ impl Queue {
 }
 
 impl RequestQueue for Queue {
-    fn take(&self) -> Vec<(String, Result<String, String>)> {
-        std::mem::take(&mut *self.0.borrow_mut())
+    fn take(&self, max: usize) -> Vec<(String, Result<String, String>)> {
+        let mut q = self.0.borrow_mut();
+        let n = max.min(q.len());
+        q.drain(..n).collect()
     }
 }
 
@@ -207,7 +209,7 @@ fn helper_drains_requests_and_dedups() {
     let out = h.run(&q);
     assert_eq!(out.requests_accepted, 3);
     assert_eq!(out.requests_rejected, 1);
-    assert!(q.take().is_empty(), "queue drained");
+    assert!(q.take(usize::MAX).is_empty(), "queue drained");
     // One read and one snapshot per volume, the strongest reason kept.
     assert_eq!(*h.opened.borrow(), vec![C.to_string(), DEV.to_string()]);
     for vol in [C, DEV] {
@@ -237,14 +239,39 @@ impl Arriving {
 }
 
 impl RequestQueue for Arriving {
-    fn take(&self) -> Vec<(String, Result<String, String>)> {
+    fn take(&self, max: usize) -> Vec<(String, Result<String, String>)> {
         self.takes.set(self.takes.get() + 1);
         self.batches
             .borrow_mut()
             .pop_front()
-            .map(|q| q.take())
+            .map(|q| q.take(max))
             .unwrap_or_default()
     }
+}
+
+#[test]
+fn rescan_never_snapshots_a_volume_twice_in_one_run() {
+    // A clock before the build floor turns the interval limit off; the
+    // one-snapshot-per-volume-per-run limit must still hold.
+    let h = Harness::new();
+    h.clock.set(1_250_000_000_000);
+    let batch = || Queue::of(&[(&[C], Reason::Warning)]);
+    let q = Arriving::of(vec![batch(), batch(), batch()]);
+    let out = h.run_with(&q);
+    assert_eq!(out.requests_accepted, 3);
+    assert_eq!(*h.opened.borrow(), vec![C.to_string()], "one read of C:");
+    assert_eq!(out.taken.len(), 1);
+}
+
+#[test]
+fn requests_per_run_are_capped_across_passes() {
+    let h = Harness::new();
+    let many = || Queue::of(&vec![(&[C][..], Reason::Request); 200]);
+    let q = Arriving::of(vec![many(), many(), many()]);
+    let out = h.run_with(&q);
+    let read = out.requests_accepted + out.requests_rejected;
+    assert_eq!(read, MAX_REQUESTS_PER_RUN);
+    assert_eq!(q.takes.get(), 2, "the budget ran out in pass 2");
 }
 
 #[test]
@@ -269,6 +296,7 @@ fn rescans_stop_after_four_passes() {
     let out = h.run_with(&q);
     assert_eq!(q.takes.get(), MAX_REQUEST_PASSES);
     assert_eq!(out.requests_accepted, MAX_REQUEST_PASSES);
+    assert_eq!(out.taken.len(), 1, "C: once, whatever the passes");
 }
 
 #[test]

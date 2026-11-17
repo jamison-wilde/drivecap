@@ -8,7 +8,7 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGet
 use windows::core::HSTRING;
 
 use super::{
-    AttemptLog, Candidate, HelperEnv, HelperOutcome, MAX_OWNER_JSON_BYTES, MAX_REQUESTS_PER_RUN,
+    AttemptLog, Candidate, HelperEnv, HelperOutcome, MAX_OWNER_JSON_BYTES,
     MIN_SNAPSHOT_INTERVAL_SECS, NtfsVolume, Owner, RequestQueue, ntfs_only, parse_owner_json,
     resolve_owner, run,
 };
@@ -305,7 +305,7 @@ struct Win32RequestQueue {
 }
 
 impl RequestQueue for Win32RequestQueue {
-    fn take(&self) -> Vec<(String, Result<String, String>)> {
+    fn take(&self, max: usize) -> Vec<(String, Result<String, String>)> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
             Err(e) => {
@@ -330,7 +330,9 @@ impl RequestQueue for Win32RequestQueue {
         }
         names.sort();
         let now = std::time::SystemTime::now();
-        take_in_order(names, &mut |n: &str| take_request(&self.dir.join(n), now))
+        take_in_order(names, max, &mut |n: &str| {
+            take_request(&self.dir.join(n), now)
+        })
     }
 }
 
@@ -340,16 +342,17 @@ impl RequestQueue for Win32RequestQueue {
 const MAX_REQUEST_ATTEMPTS: usize = 1024;
 
 /// Try `names` (sorted oldest first) with `take` until
-/// [`MAX_REQUESTS_PER_RUN`] are taken or [`MAX_REQUEST_ATTEMPTS`] tried.
+/// `max` are taken or [`MAX_REQUEST_ATTEMPTS`] tried.
 fn take_in_order(
     names: Vec<(u64, String)>,
+    max: usize,
     take: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Vec<(String, Result<String, String>)> {
     let pending = names.len();
     let mut out = Vec::new();
     let mut taken = 0usize;
     for (_, n) in names.into_iter().take(MAX_REQUEST_ATTEMPTS) {
-        if taken == MAX_REQUESTS_PER_RUN {
+        if taken == max {
             break;
         }
         let body = take(&n);
@@ -433,7 +436,7 @@ impl AttemptLog for NoAttempts {
 struct NoRequests;
 
 impl RequestQueue for NoRequests {
-    fn take(&self) -> Vec<(String, Result<String, String>)> {
+    fn take(&self, _max: usize) -> Vec<(String, Result<String, String>)> {
         Vec::new()
     }
 }
@@ -444,7 +447,7 @@ struct OnceQueue(String);
 
 #[cfg(feature = "dev-helper")]
 impl RequestQueue for OnceQueue {
-    fn take(&self) -> Vec<(String, Result<String, String>)> {
+    fn take(&self, _max: usize) -> Vec<(String, Result<String, String>)> {
         vec![("--once".into(), Ok(self.0.clone()))]
     }
 }
@@ -592,6 +595,7 @@ fn peak_working_set() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helper::MAX_REQUESTS_PER_RUN;
 
     #[test]
     fn profile_list_finds_the_current_users_profile() {
@@ -619,7 +623,7 @@ mod tests {
         // 300 oldest entries that can never be taken (links left in
         // place, files held open), then 5 real requests.
         let names: Vec<(u64, String)> = (0..305).map(|i| (i, format!("{i}.json"))).collect();
-        let taken = take_in_order(names, &mut |n: &str| {
+        let taken = take_in_order(names, MAX_REQUESTS_PER_RUN, &mut |n: &str| {
             let i: u64 = n.trim_end_matches(".json").parse().unwrap();
             if i < 300 {
                 Err("left in place".into())
@@ -639,7 +643,7 @@ mod tests {
         // Attempts are capped, successes too.
         let many: Vec<(u64, String)> = (0..5000).map(|i| (i, format!("{i}.json"))).collect();
         let mut tries = 0;
-        let taken = take_in_order(many.clone(), &mut |_| {
+        let taken = take_in_order(many.clone(), MAX_REQUESTS_PER_RUN, &mut |_| {
             tries += 1;
             Err("stuck".into())
         });
@@ -647,7 +651,7 @@ mod tests {
             (tries, taken.len()),
             (MAX_REQUEST_ATTEMPTS, MAX_REQUEST_ATTEMPTS)
         );
-        let taken = take_in_order(many, &mut |n: &str| Ok(n.to_string()));
+        let taken = take_in_order(many, MAX_REQUESTS_PER_RUN, &mut |n: &str| Ok(n.to_string()));
         assert_eq!(taken.len(), MAX_REQUESTS_PER_RUN);
     }
 
