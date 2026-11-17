@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(s.state, RowState::Snoozed(SnoozeChoice::TenMin));
         assert!(s.snooze_active && s.gaps.is_empty());
         let nl = by_id("v4");
-        assert_eq!(nl.value, "Zz next level");
+        assert_eq!(nl.value, "Zz next threshold");
         assert_eq!(nl.state, RowState::Snoozed(SnoozeChoice::NextLevel));
     }
 

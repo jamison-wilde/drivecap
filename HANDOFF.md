@@ -23,7 +23,7 @@ A standalone Windows tray app + always-on-top "stack card" disk-space warner, sp
 - [ ] USB stick / USB HDD: excluded by default; Volumes ▸ opt-in follows the GUID across letters.
 - [ ] Network folder in `extraPaths`: unplug → `?` row, drops from minimized after 5 min, no UI freeze.
 - [ ] Parked HDD (spec §4): watch for spin-up on polls; if it wakes, file follow-up for healthy-HDD backoff.
-- [ ] Dire: set `direGb` above current free in config → halo, pinned, Next level greyed, snooze timed only.
+- [ ] Dire: set `direGb` above current free in config → halo, pinned, Next threshold greyed, snooze timed only.
 - [ ] `drivecap status` from cmd/PowerShell prints (AttachConsole path in release build).
 - [ ] MSI upgrade over a running instance closes it cleanly (WM_CLOSE) — no ghost tray icon.
 

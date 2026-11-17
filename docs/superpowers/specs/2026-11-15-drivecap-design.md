@@ -54,9 +54,9 @@ Rust builds (`target/` trees, worktrees, cargo registry) silently fill drives un
 
 ### Snooze (decided)
 
-- Per-row and snooze-all; duration choice 10 min / 1 h / Next level (default 10 min).
+- Per-row and snooze-all; duration choice 10 min / 1 h / Next threshold (default 10 min; UI name for "until the next level").
 - **Break-through:** a new level crossing, or entering dire, clears that volume's snooze.
-- A dire volume **can** be snoozed, but **only for a timed duration — never "Next level"** (caps silence on a dire drive).
+- A dire volume **can** be snoozed, but **only for a timed duration — never "Next threshold"** (caps silence on a dire drive).
 - Snoozed surface does not fade in for periodic reminders.
 - Snooze-all (header Zz, or right-click/tray Snooze ▸ applied to all) hides the card immediately (fade out starts at once, no linger). Waking all does not hide. (User, 2026-11-15.)
 

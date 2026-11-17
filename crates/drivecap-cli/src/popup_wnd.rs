@@ -66,7 +66,7 @@ const BOTTOM_PAD: i32 = 6;
 pub const CHIPS: [(SnoozeChoice, &str); 3] = [
     (SnoozeChoice::TenMin, "10 min"),
     (SnoozeChoice::OneHour, "1 h"),
-    (SnoozeChoice::NextLevel, "Next level"),
+    (SnoozeChoice::NextLevel, "Next threshold"),
 ];
 pub const CHANGE_LABEL: &str = "Change…";
 

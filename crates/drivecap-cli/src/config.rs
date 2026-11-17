@@ -60,7 +60,7 @@ impl SnoozeChoice {
         match self {
             SnoozeChoice::TenMin => "10 min",
             SnoozeChoice::OneHour => "1 h",
-            SnoozeChoice::NextLevel => "next level",
+            SnoozeChoice::NextLevel => "next threshold",
         }
     }
 
@@ -696,7 +696,7 @@ mod tests {
     fn snooze_choice_labels_and_durations() {
         assert_eq!(SnoozeChoice::TenMin.label(), "10 min");
         assert_eq!(SnoozeChoice::OneHour.label(), "1 h");
-        assert_eq!(SnoozeChoice::NextLevel.label(), "next level");
+        assert_eq!(SnoozeChoice::NextLevel.label(), "next threshold");
         assert_eq!(SnoozeChoice::TenMin.duration_ms(), Some(600_000));
         assert_eq!(SnoozeChoice::OneHour.duration_ms(), Some(3_600_000));
         assert_eq!(SnoozeChoice::NextLevel.duration_ms(), None);

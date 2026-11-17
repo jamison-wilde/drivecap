@@ -48,7 +48,7 @@ pub struct RowRef {
 }
 
 /// Whether `Snooze ▸` is enabled, and whether its target is dire
-/// ("Until next level" is then disabled).
+/// ("Until next threshold" is then disabled).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnoozeSpec {
     pub enabled: bool,
@@ -58,7 +58,7 @@ pub struct SnoozeSpec {
 /// `Snooze ▸` for the menu opened over row `row` (or over no row): a row
 /// target is snoozable when it is at risk; the all-volumes target when any
 /// row is — otherwise the item would only hide a tray-forced card for
-/// nothing. "Until next level" is off for a dire row.
+/// nothing. "Until next threshold" is off for a dire row.
 pub fn snooze_spec(view: &SurfaceView, row: Option<usize>) -> SnoozeSpec {
     let at_risk =
         |s: RowState| matches!(s, RowState::Warning | RowState::Dire | RowState::Snoozed(_));
@@ -95,7 +95,7 @@ fn snooze_sub(snooze: SnoozeSpec) -> MenuNode {
             item(ID_SNOOZE_1_HOUR, "1 hour", true),
             item(
                 ID_SNOOZE_NEXT_LEVEL,
-                "Until next level",
+                "Until next threshold",
                 !snooze.target_dire,
             ),
         ],
@@ -252,7 +252,10 @@ mod tests {
             ]
         );
         let (snooze, _) = sub(&m, "Snooze");
-        assert_eq!(labels(snooze), ["10 minutes", "1 hour", "Until next level"]);
+        assert_eq!(
+            labels(snooze),
+            ["10 minutes", "1 hour", "Until next threshold"]
+        );
     }
 
     #[test]

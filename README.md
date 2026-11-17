@@ -27,7 +27,7 @@ tight, and stays out of your way the rest of the time.
   stays on screen with a slow halo until you deal with it.
 - **No nagging.** A level you were already warned about stays quiet if
   free space wobbles around it. Snooze one drive or all of them for
-  10 minutes, an hour, or until the next level. A new crossing always
+  10 minutes, an hour, or until the next threshold. A new crossing always
   breaks through.
 - **Never in the way.** The card never takes focus, and clicks pass
   through it while it's idle. Rest the cursor on it for a moment to
@@ -119,7 +119,7 @@ When something needs attention, the card fades in, holds for a few
 seconds, and fades out. It doesn't wait for a click, and it doesn't
 steal focus. A dire card is the exception: it stays on screen and
 clickable until the drive recovers or you snooze it. A dire drive can
-only be snoozed for a set time, never "until next level".
+only be snoozed for a set time, never "until next threshold".
 
 `drivecap status` prints the watched drives, their free space and zone.
 Run `drivecap --help` for the other options.
@@ -142,7 +142,7 @@ drivecap keeps running on its previous settings and logs a warning.
   "includeUsb": false,
   "pollIntervalSecs": 60,
   "idleOpacityPct": 50,
-  "snooze": "10min",                // "10min" | "1h" | "nextLevel"
+  "snooze": "10min",                // "10min" | "1h" | "nextLevel" (next threshold)
   "mode": "expanded",               // "expanded" | "minimized"
   "pinned": false,                  // true = the card stays on screen (header pin)
   "font": { "face": "Segoe UI", "pointSize": 9, "weight": 400 },

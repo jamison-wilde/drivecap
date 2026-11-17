@@ -9,7 +9,7 @@ All notable changes to Drivecap are documented here. Format based on [Keep a Cha
 - Always-on-top, never-focus-stealing stack card (layered window, per-pixel alpha) that warns when a watched volume drops below its threshold (default 20 GB), again at every step below it (default 5 GB), and stays pinned with a slow halo once a drive is dire (default 2 GB).
 - Debounced level crossings: a level re-arms only after free space rises a full step above it.
 - Periodic reminders that speed up from every 60 s at the threshold to every 10 s near dire.
-- Per-row and snooze-all (10 min / 1 h / next level); new crossings and dire break through. Snooze-all hides the card immediately.
+- Per-row and snooze-all (10 min / 1 h / next threshold); new crossings and dire break through. Snooze-all hides the card immediately.
 - Severity-coloured tray icon with tooltip; left-click shows the card, right-click opens Snooze, Volumes, Font…, Edit config.json and Quit.
 - Opacity popup with live preview and settings popup (snooze length, font picker, config, quit).
 - Watches internal fixed drives by default, excluding USB sticks and USB hard drives; opt volumes in or out from the Volumes menu. Rules follow a volume's GUID across drive letters.
@@ -18,3 +18,7 @@ All notable changes to Drivecap are documented here. Format based on [Keep a Cha
 - `~/.drivecap/config.json` with defaults written on first run and live reload on edit; malformed files are never overwritten.
 - Header pin button: keeps the card on screen (still see-through and click-through at rest) until unpinned; remembered as `pinned` in `config.json`.
 - `drivecap status` command, single-instance guard (relaunching shows the card), per-user MSI with login autostart.
+
+### Changed
+
+- The "next level" snooze choice is now called "Next threshold" everywhere it is shown (settings popup, Snooze menus, row and title text). The `config.json` value stays `"nextLevel"`.

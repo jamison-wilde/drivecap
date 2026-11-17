@@ -257,6 +257,19 @@ mod tests {
     }
 
     #[test]
+    fn snooze_chips_fit_inside_the_popup_padding() {
+        let PopupGeom::Settings(s) = settings() else {
+            unreachable!()
+        };
+        let last = s.chips[2].1;
+        assert!(
+            last.right() <= 230 - 10,
+            "last chip ends at {}",
+            last.right()
+        );
+    }
+
+    #[test]
     fn selected_chip_is_inverted() {
         let g = settings();
         let PopupGeom::Settings(s) = &g else {
