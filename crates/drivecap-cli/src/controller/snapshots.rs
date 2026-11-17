@@ -1,16 +1,18 @@
 //! The controller's snapshot side (spec §5.2, §5.5): which volumes get
 //! snapshots and when, helper results, and the investigate entry point.
 //!
-//! Only local, fixed (non-removable) watched volumes are requested; the
-//! adapter further keeps only those the helper accepts (NTFS, not USB).
-//! Snapshot triggers are silent background work, so quiet while
-//! presenting and snooze-all never suppress them; but a daily snapshot
-//! does not start while the user is presenting (not a quiet moment).
+//! Only watched volumes that are local, fixed (non-removable) and, once
+//! the trigger worker's survey is in, NTFS are eligible; the adapter
+//! filters again by the helper's own rule. Snapshot triggers are silent
+//! background work, so quiet while presenting and snooze-all never
+//! suppress them; but a daily snapshot does not start while the user is
+//! presenting (not a quiet moment).
 
 use super::{Controller, Effect};
 use crate::alerts::AlertEvent;
 use crate::config::VolumeId;
-use crate::snapshot_sched::{HelperOutcome, HelperStatus, LastRun};
+use crate::polling::VolState;
+use crate::snapshot_sched::{FailureKind, HelperOutcome, HelperStatus, LastRun};
 use crate::volumes::VolumeKind;
 use drivecap_snap::snapshot::Reason;
 
@@ -21,13 +23,47 @@ impl Controller {
         self.helper_status.as_ref()
     }
 
+    /// "Where did the space go?" without a row has a volume to open (the
+    /// menu entry is disabled otherwise).
+    pub fn can_investigate_worst(&self) -> bool {
+        self.worst_snapshottable().is_some()
+    }
+
+    fn eligible(&self, v: &VolState) -> bool {
+        v.info.kind == VolumeKind::Local
+            && !v.info.removable
+            && self
+                .ntfs
+                .as_ref()
+                .is_none_or(|n| n.iter().any(|id| id.0.eq_ignore_ascii_case(&v.info.id.0)))
+    }
+
     /// The watched volumes a snapshot may cover.
     pub(super) fn snapshot_volumes(&self) -> Vec<VolumeId> {
         self.vols
             .iter()
-            .filter(|v| v.info.kind == VolumeKind::Local && !v.info.removable)
+            .filter(|v| self.eligible(v))
             .map(|v| v.info.id.clone())
             .collect()
+    }
+
+    /// The worst eligible volume: severity, then least free.
+    fn worst_snapshottable(&self) -> Option<&VolState> {
+        self.vols
+            .iter()
+            .filter(|v| self.eligible(v))
+            .min_by_key(|v| {
+                let rank = v.alert.zone.severity_rank();
+                (rank, v.alert.free.unwrap_or(u64::MAX))
+            })
+    }
+
+    /// The trigger worker's survey: which volumes are NTFS, and the
+    /// newest daily in the store (seeds the daily schedule).
+    pub(super) fn survey(&mut self, ntfs: Vec<VolumeId>, newest_daily: Option<u64>, now: u64) {
+        self.ntfs = Some(ntfs);
+        self.snap.set_volumes(self.snapshot_volumes());
+        self.snap.seed_last_daily(newest_daily, now);
     }
 
     /// A warning-level crossing (or dire entry) queues that volume's
@@ -73,12 +109,12 @@ impl Controller {
         }
     }
 
-    /// Records how a trigger went; failures are logged at most once an
-    /// hour.
+    /// Records how a trigger went; each kind of failure is logged at most
+    /// once an hour.
     pub(super) fn helper_result(&mut self, outcome: HelperOutcome, now: u64) {
         let (status, problem) = match outcome {
             HelperOutcome::Started { last_run } => match last_run {
-                LastRun::Ok => (None, None),
+                LastRun::Ok | LastRun::Running => (None, None),
                 LastRun::InstanceBusy => {
                     log::debug!("snapshot: the previous helper run found another instance");
                     (None, None)
@@ -86,37 +122,36 @@ impl Controller {
                 LastRun::StoreInsecure => {
                     let s = HelperStatus::StoreInsecure;
                     let msg = s.message();
-                    (Some(s), Some(msg))
+                    (Some(s), Some((FailureKind::StoreInsecure, msg)))
                 }
-                LastRun::Other(code) => (
-                    None,
-                    Some(format!("previous helper run exited {:#010x}", code as u32)),
-                ),
+                LastRun::Other(code) => {
+                    let msg = format!("previous helper run exited {:#010x}", code as u32);
+                    (None, Some((FailureKind::LastRunFailed, msg)))
+                }
             },
             HelperOutcome::Unavailable(why) => {
                 let s = HelperStatus::Unavailable(why);
                 let msg = s.message();
-                (Some(s), Some(msg))
+                (Some(s), Some((FailureKind::Unavailable, msg)))
             }
-            HelperOutcome::Failed(e) => (self.helper_status.clone(), Some(e)),
+            HelperOutcome::Failed(e) => {
+                (self.helper_status.clone(), Some((FailureKind::Failed, e)))
+            }
         };
         self.helper_status = status;
-        if let Some(msg) = problem
-            && self.snap.on_failure(now)
+        if let Some((kind, msg)) = problem
+            && self.snap.on_failure(kind, now)
         {
             log::warn!("snapshot: {msg} (logged at most once an hour)");
         }
     }
 
     /// "Where did the space go?": the named volume if still watched, else
-    /// (`None`) the worst one; `from_warning` when it is at risk.
+    /// (`None`) the worst eligible one; `from_warning` when it is at risk.
     pub(super) fn investigate(&self, target: Option<VolumeId>, fx: &mut Vec<Effect>) {
         let vol = match &target {
             Some(id) => self.vols.get(id),
-            None => self.vols.iter().min_by_key(|v| {
-                let rank = v.alert.zone.severity_rank();
-                (rank, v.alert.free.unwrap_or(u64::MAX))
-            }),
+            None => self.worst_snapshottable(),
         };
         if let Some(v) = vol {
             fx.push(Effect::OpenInvestigate {

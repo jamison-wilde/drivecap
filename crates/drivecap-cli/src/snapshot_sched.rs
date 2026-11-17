@@ -4,17 +4,20 @@
 //! - **Warning crossing:** [`SnapshotScheduler::on_crossing`] says yes at
 //!   most once per volume per crossing. The alert engine already debounces
 //!   crossings; a volume that recovers and falls past the same level again
-//!   within [`CROSSING_MIN_INTERVAL_MS`] gets no second snapshot.
+//!   within [`CROSSING_MIN_INTERVAL_MS`] gets no second snapshot, and no
+//!   volume gets more than [`CROSSING_BUDGET_PER_DAY`] warning snapshots in
+//!   any 24 h (a workload that frees and refills a level every cycle).
 //! - **Daily, at a quiet moment:** [`SnapshotScheduler::on_tick`] is due
 //!   once [`DAILY_INTERVAL_MS`] has passed since the last daily, the user
 //!   has been idle for [`QUIET_IDLE_MS`], and battery saver is off; after
 //!   [`DAILY_FORCE_MS`] it no longer waits for idle (battery saver still
-//!   defers it). Builder's call: the first daily after the app starts is
-//!   due at the first quiet moment (the app does not know when the last
-//!   one ran; the helper's own minimum interval covers a quick restart),
-//!   and it is forced 36 h after start.
-//! - **Failures:** [`SnapshotScheduler::on_failure`] lets a failure be
-//!   logged at most once per [`FAILURE_LOG_INTERVAL_MS`].
+//!   defers it). The last daily comes from the store
+//!   ([`SnapshotScheduler::seed_last_daily`]), so a restart does not cost
+//!   an extra full read; nothing is due before that seed arrives. With no
+//!   stored daily (or an unreadable store) the first one is due at the
+//!   first quiet moment and forced 36 h after start.
+//! - **Failures:** [`SnapshotScheduler::on_failure`] lets each
+//!   [`FailureKind`] be logged at most once per [`FAILURE_LOG_INTERVAL_MS`].
 //!
 //! Times are wall-clock unix ms. A clock that jumps backwards rebases the
 //! stored stamps to `now`, so a jump can delay a trigger by at most one
@@ -27,6 +30,7 @@ use std::collections::HashMap;
 
 use crate::config::VolumeId;
 use crate::helper_store::{HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED};
+use crate::helper_task::SCHED_S_TASK_RUNNING;
 
 const HOUR_MS: u64 = 3_600_000;
 /// A daily snapshot is due this long after the last one.
@@ -37,14 +41,24 @@ pub const DAILY_FORCE_MS: u64 = 36 * HOUR_MS;
 pub const QUIET_IDLE_MS: u64 = 10 * 60_000;
 /// One volume's warning snapshots are at least this far apart.
 pub const CROSSING_MIN_INTERVAL_MS: u64 = 10 * 60_000;
-/// Trigger failures are logged at most this often.
+/// Most warning snapshots one volume gets in any 24 h.
+pub const CROSSING_BUDGET_PER_DAY: u64 = 4;
+/// Each kind of trigger failure is logged at most this often.
 pub const FAILURE_LOG_INTERVAL_MS: u64 = HOUR_MS;
 
-/// Task Scheduler's `SCHED_S_TASK_RUNNING`: the task is running now.
-const SCHED_S_TASK_RUNNING: i32 = 0x0004_1301;
 /// Task Scheduler's `SCHED_S_TASK_HAS_NOT_RUN`: never run since it was
 /// registered.
 const SCHED_S_TASK_HAS_NOT_RUN: i32 = 0x0004_1303;
+
+/// Which failure is being logged (each has its own rate limit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    Unavailable,
+    StoreInsecure,
+    Failed,
+    /// The previous run ended with an unexpected code.
+    LastRunFailed,
+}
 
 /// Decides when snapshots are requested. Holds only stamps; the caller
 /// says which volumes are eligible ([`Self::set_volumes`]).
@@ -52,9 +66,12 @@ const SCHED_S_TASK_HAS_NOT_RUN: i32 = 0x0004_1303;
 pub struct SnapshotScheduler {
     /// When the scheduler started (the 36 h force before any daily).
     started: u64,
+    /// The store's newest daily has been read ([`Self::seed_last_daily`]).
+    seeded: bool,
     last_daily: Option<u64>,
-    last_crossing: HashMap<VolumeId, u64>,
-    last_failure_log: Option<u64>,
+    /// Per volume, when its recent warning snapshots were requested.
+    crossings: HashMap<VolumeId, Vec<u64>>,
+    last_failure_log: HashMap<FailureKind, u64>,
     /// Volumes a daily snapshot covers.
     volumes: Vec<VolumeId>,
 }
@@ -69,45 +86,73 @@ fn elapsed(stamp: &mut u64, now: u64) -> u64 {
 }
 
 impl SnapshotScheduler {
-    /// A scheduler with no daily taken yet.
+    /// A scheduler with no daily taken yet, waiting for its seed.
     pub fn new(now: u64) -> Self {
         Self {
             started: now,
+            seeded: false,
             last_daily: None,
-            last_crossing: HashMap::new(),
-            last_failure_log: None,
+            crossings: HashMap::new(),
+            last_failure_log: HashMap::new(),
             volumes: Vec::new(),
         }
     }
 
     /// The volumes a daily snapshot covers (snapshottable watched ones).
     pub fn set_volumes(&mut self, volumes: Vec<VolumeId>) {
-        self.last_crossing.retain(|v, _| volumes.contains(v));
+        self.crossings.retain(|v, _| volumes.contains(v));
         self.volumes = volumes;
     }
 
+    /// The newest daily in the store (`None`: none, or the store could
+    /// not be read), capped at `now`. Never moves the last daily back.
+    pub fn seed_last_daily(&mut self, newest: Option<u64>, now: u64) {
+        self.seeded = true;
+        if let Some(t) = newest.map(|t| t.min(now)) {
+            self.last_daily = Some(self.last_daily.map_or(t, |d| d.max(t)));
+        }
+    }
+
     /// Volume `v` crossed a warning level: `true` to request its warning
-    /// snapshot now (at most once per [`CROSSING_MIN_INTERVAL_MS`]).
+    /// snapshot now (at most once per [`CROSSING_MIN_INTERVAL_MS`], and
+    /// [`CROSSING_BUDGET_PER_DAY`] per 24 h).
     pub fn on_crossing(&mut self, v: &VolumeId, now: u64) -> bool {
-        if let Some(last) = self.last_crossing.get_mut(v)
-            && elapsed(last, now) < CROSSING_MIN_INTERVAL_MS
+        let times = self.crossings.entry(v.clone()).or_default();
+        for t in times.iter_mut() {
+            if *t > now {
+                *t = now;
+            }
+        }
+        times.retain(|t| now - t < DAILY_INTERVAL_MS);
+        if times
+            .last()
+            .is_some_and(|t| now - t < CROSSING_MIN_INTERVAL_MS)
         {
             return false;
         }
-        self.last_crossing.insert(v.clone(), now);
+        if times.len() as u64 >= CROSSING_BUDGET_PER_DAY {
+            log::info!(
+                "snapshot: {} crossed again; {CROSSING_BUDGET_PER_DAY} warning snapshots \
+                 in 24 h already, none taken",
+                v.0
+            );
+            return false;
+        }
+        times.push(now);
         true
     }
 
     /// The periodic check: `Some(volumes)` when the daily snapshot is due
     /// (see module docs). `idle_ms` is the time since the user's last
-    /// input. Nothing is due while no volume is eligible.
+    /// input. Nothing is due while no volume is eligible or before the
+    /// seed.
     pub fn on_tick(
         &mut self,
         now: u64,
         idle_ms: u64,
         on_battery_saver: bool,
     ) -> Option<Vec<VolumeId>> {
-        if on_battery_saver || self.volumes.is_empty() {
+        if on_battery_saver || self.volumes.is_empty() || !self.seeded {
             return None;
         }
         let since = match self.last_daily.as_mut() {
@@ -129,15 +174,15 @@ impl SnapshotScheduler {
         Some(self.volumes.clone())
     }
 
-    /// A trigger failed: `true` if it should be logged (at most once per
-    /// [`FAILURE_LOG_INTERVAL_MS`]).
-    pub fn on_failure(&mut self, now: u64) -> bool {
-        if let Some(last) = self.last_failure_log.as_mut()
+    /// A trigger failed: `true` if it should be logged (each kind at most
+    /// once per [`FAILURE_LOG_INTERVAL_MS`]).
+    pub fn on_failure(&mut self, kind: FailureKind, now: u64) -> bool {
+        if let Some(last) = self.last_failure_log.get_mut(&kind)
             && elapsed(last, now) < FAILURE_LOG_INTERVAL_MS
         {
             return false;
         }
-        self.last_failure_log = Some(now);
+        self.last_failure_log.insert(kind, now);
         true
     }
 }
@@ -145,8 +190,10 @@ impl SnapshotScheduler {
 /// The helper task's previous run, from its `LastTaskResult`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastRun {
-    /// Succeeded, never ran, or is running now.
+    /// Succeeded, or never ran.
     Ok,
+    /// `SCHED_S_TASK_RUNNING`: an instance is running now.
+    Running,
     /// Exit [`HELPER_EXIT_STORE_REFUSED`]: the store failed its trust
     /// checks (ADR-0005).
     StoreInsecure,
@@ -160,7 +207,8 @@ pub enum LastRun {
 /// Maps a `LastTaskResult` code.
 pub fn classify_last_result(code: i32) -> LastRun {
     match code {
-        0 | SCHED_S_TASK_RUNNING | SCHED_S_TASK_HAS_NOT_RUN => LastRun::Ok,
+        0 | SCHED_S_TASK_HAS_NOT_RUN => LastRun::Ok,
+        SCHED_S_TASK_RUNNING => LastRun::Running,
         HELPER_EXIT_STORE_REFUSED => LastRun::StoreInsecure,
         HELPER_EXIT_INSTANCE_REFUSED => LastRun::InstanceBusy,
         other => LastRun::Other(other),
@@ -215,7 +263,64 @@ mod tests {
     fn sched() -> SnapshotScheduler {
         let mut s = SnapshotScheduler::new(T0);
         s.set_volumes(vec![vol("c"), vol("d")]);
+        s.seed_last_daily(None, T0);
         s
+    }
+
+    #[test]
+    fn no_daily_before_the_store_was_read() {
+        let mut s = SnapshotScheduler::new(T0);
+        s.set_volumes(vec![vol("c")]);
+        assert_eq!(s.on_tick(T0 + DAILY_FORCE_MS, QUIET_IDLE_MS, false), None);
+        s.seed_last_daily(None, T0 + DAILY_FORCE_MS);
+        assert!(
+            s.on_tick(T0 + DAILY_FORCE_MS, QUIET_IDLE_MS, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn daily_after_restart_waits_for_the_stored_daily() {
+        let mut s = SnapshotScheduler::new(T0);
+        s.set_volumes(vec![vol("c")]);
+        let seed = T0 - 2 * HOUR_MS;
+        s.seed_last_daily(Some(seed), T0);
+        assert_eq!(s.on_tick(T0 + MIN, QUIET_IDLE_MS, false), None);
+        let due = seed + DAILY_INTERVAL_MS;
+        assert_eq!(s.on_tick(due - 1, QUIET_IDLE_MS, false), None);
+        assert!(s.on_tick(due, QUIET_IDLE_MS, false).is_some());
+    }
+
+    #[test]
+    fn a_stored_daily_in_the_future_is_capped_at_now() {
+        let mut s = SnapshotScheduler::new(T0);
+        s.set_volumes(vec![vol("c")]);
+        s.seed_last_daily(Some(T0 + 400 * DAILY_INTERVAL_MS), T0);
+        assert!(
+            s.on_tick(T0 + DAILY_INTERVAL_MS, QUIET_IDLE_MS, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_later_seed_never_moves_the_last_daily_back() {
+        let mut s = sched();
+        assert!(s.on_tick(T0, QUIET_IDLE_MS, false).is_some());
+        s.seed_last_daily(Some(T0 - 20 * HOUR_MS), T0 + MIN);
+        assert_eq!(s.on_tick(T0 + 2 * MIN, QUIET_IDLE_MS, false), None);
+    }
+
+    #[test]
+    fn crossings_are_budgeted_per_volume_per_day() {
+        let mut s = sched();
+        let step = CROSSING_MIN_INTERVAL_MS;
+        for i in 0..CROSSING_BUDGET_PER_DAY {
+            assert!(s.on_crossing(&vol("c"), T0 + i * step), "crossing {i}");
+        }
+        let next = T0 + CROSSING_BUDGET_PER_DAY * step;
+        assert!(!s.on_crossing(&vol("c"), next), "over budget");
+        assert!(s.on_crossing(&vol("d"), next), "per volume");
+        assert!(s.on_crossing(&vol("c"), T0 + DAILY_INTERVAL_MS), "a day on");
     }
 
     /// A scheduler whose first daily ran at `T0`.
@@ -296,6 +401,7 @@ mod tests {
     #[test]
     fn no_daily_without_eligible_volumes() {
         let mut s = SnapshotScheduler::new(T0);
+        s.seed_last_daily(None, T0);
         assert_eq!(s.on_tick(T0 + MIN, QUIET_IDLE_MS, false), None);
         s.set_volumes(vec![vol("c")]);
         assert_eq!(
@@ -317,19 +423,24 @@ mod tests {
 
     #[test]
     fn trigger_failure_is_rate_limited() {
+        use FailureKind::{Failed, StoreInsecure, Unavailable};
         let mut s = sched();
-        assert!(s.on_failure(T0));
-        assert!(!s.on_failure(T0 + MIN));
-        assert!(!s.on_failure(T0 + FAILURE_LOG_INTERVAL_MS - 1));
-        assert!(s.on_failure(T0 + FAILURE_LOG_INTERVAL_MS));
-        assert!(!s.on_failure(T0 + FAILURE_LOG_INTERVAL_MS + MIN));
+        assert!(s.on_failure(Failed, T0));
+        assert!(!s.on_failure(Failed, T0 + MIN));
+        assert!(!s.on_failure(Failed, T0 + FAILURE_LOG_INTERVAL_MS - 1));
+        assert!(s.on_failure(Failed, T0 + FAILURE_LOG_INTERVAL_MS));
+        assert!(!s.on_failure(Failed, T0 + FAILURE_LOG_INTERVAL_MS + MIN));
+        // Each kind has its own hour.
+        assert!(s.on_failure(StoreInsecure, T0 + MIN));
+        assert!(s.on_failure(Unavailable, T0 + MIN));
+        assert!(!s.on_failure(StoreInsecure, T0 + 2 * MIN));
     }
 
     #[test]
     fn last_task_result_codes_map() {
         assert_eq!(classify_last_result(0), LastRun::Ok);
         assert_eq!(classify_last_result(0x0004_1303), LastRun::Ok);
-        assert_eq!(classify_last_result(0x0004_1301), LastRun::Ok);
+        assert_eq!(classify_last_result(0x0004_1301), LastRun::Running);
         assert_eq!(classify_last_result(0x4443_0001), LastRun::StoreInsecure);
         assert_eq!(classify_last_result(0x4443_0002), LastRun::InstanceBusy);
         assert_eq!(classify_last_result(1), LastRun::Other(1));

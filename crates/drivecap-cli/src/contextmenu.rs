@@ -142,6 +142,7 @@ mod tests {
         let nodes = crate::menu::tray_menu(
             &[(crate::config::VolumeId("c".into()), "C: X".into(), true)],
             crate::menu::SnoozeSpec::default(),
+            true,
         );
         let menu = build(&nodes).expect("menu");
         // SAFETY: the root menu built above, never shown.

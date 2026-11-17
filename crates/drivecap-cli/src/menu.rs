@@ -123,13 +123,17 @@ fn volumes_sub(connected: &[(VolumeId, String, bool)]) -> MenuNode {
 }
 
 /// The card's right-click menu; `row` is the row under the cursor.
+/// `worst_ok`: off a row, "Where did the space go?" has a volume to open
+/// (else it is greyed); over a row it opens that row's volume.
 pub fn card_menu(
     row: Option<&RowRef>,
     connected: &[(VolumeId, String, bool)],
     snooze: SnoozeSpec,
+    worst_ok: bool,
 ) -> Vec<MenuNode> {
+    let investigate = row.is_some() || worst_ok;
     let mut m = vec![
-        item(ID_INVESTIGATE, "Where did the space go?", true),
+        item(ID_INVESTIGATE, "Where did the space go?", investigate),
         MenuNode::Separator,
         snooze_sub(snooze),
     ];
@@ -147,8 +151,12 @@ pub fn card_menu(
 }
 
 /// The tray icon's right-click menu: the card menu without row items.
-pub fn tray_menu(connected: &[(VolumeId, String, bool)], snooze: SnoozeSpec) -> Vec<MenuNode> {
-    card_menu(None, connected, snooze)
+pub fn tray_menu(
+    connected: &[(VolumeId, String, bool)],
+    snooze: SnoozeSpec,
+    worst_ok: bool,
+) -> Vec<MenuNode> {
+    card_menu(None, connected, snooze, worst_ok)
 }
 
 /// The command for a picked item id (`0` = dismissed → `None`). Snooze
@@ -246,7 +254,7 @@ mod tests {
 
     #[test]
     fn card_menu_with_row_has_hide() {
-        let m = card_menu(Some(&row_ref()), &connected(), ON);
+        let m = card_menu(Some(&row_ref()), &connected(), ON, true);
         assert_eq!(
             labels(&m),
             [
@@ -270,13 +278,13 @@ mod tests {
 
     #[test]
     fn card_menu_off_a_row_has_no_hide() {
-        let m = card_menu(None, &connected(), ON);
+        let m = card_menu(None, &connected(), ON, true);
         assert!(!labels(&m).contains(&"Hide this volume"));
     }
 
     #[test]
     fn tray_menu_has_no_hide() {
-        let m = tray_menu(&connected(), ON);
+        let m = tray_menu(&connected(), ON, true);
         assert_eq!(
             labels(&m),
             [
@@ -296,13 +304,29 @@ mod tests {
     fn menu_has_where_did_space_go_on_card_and_tray() {
         let c = connected();
         for m in [
-            card_menu(Some(&row_ref()), &c, ON),
-            card_menu(None, &c, ON),
-            tray_menu(&c, SnoozeSpec::default()),
+            card_menu(Some(&row_ref()), &c, ON, true),
+            card_menu(None, &c, ON, true),
+            tray_menu(&c, SnoozeSpec::default(), true),
         ] {
             assert_eq!(labels(&m)[0], "Where did the space go?");
             assert_eq!(item(&m, ID_INVESTIGATE), (false, true));
         }
+    }
+
+    #[test]
+    fn where_did_space_go_is_disabled_without_a_snapshottable_volume() {
+        let c = connected();
+        assert_eq!(
+            item(&tray_menu(&c, ON, false), ID_INVESTIGATE),
+            (false, false)
+        );
+        assert_eq!(
+            item(&card_menu(None, &c, ON, false), ID_INVESTIGATE),
+            (false, false)
+        );
+        // Over a row it targets that row's volume: always enabled.
+        let m = card_menu(Some(&row_ref()), &c, ON, false);
+        assert_eq!(item(&m, ID_INVESTIGATE), (false, true));
     }
 
     #[test]
@@ -325,12 +349,12 @@ mod tests {
             enabled: true,
             target_dire: true,
         };
-        let m = card_menu(Some(&row_ref()), &connected(), dire);
+        let m = card_menu(Some(&row_ref()), &connected(), dire, true);
         let (snooze, enabled) = sub(&m, "Snooze");
         assert!(enabled);
         assert_eq!(item(snooze, ID_SNOOZE_NEXT_LEVEL), (false, false));
         assert_eq!(item(snooze, ID_SNOOZE_10_MIN), (false, true));
-        let m = card_menu(Some(&row_ref()), &connected(), ON);
+        let m = card_menu(Some(&row_ref()), &connected(), ON, true);
         assert_eq!(
             item(sub(&m, "Snooze").0, ID_SNOOZE_NEXT_LEVEL),
             (false, true)
@@ -339,20 +363,20 @@ mod tests {
 
     #[test]
     fn snooze_disabled_when_nothing_to_snooze() {
-        let m = tray_menu(&connected(), SnoozeSpec::default());
+        let m = tray_menu(&connected(), SnoozeSpec::default(), true);
         assert!(!sub(&m, "Snooze").1);
     }
 
     #[test]
     fn volumes_submenu_checks_watched() {
-        let m = card_menu(None, &connected(), ON);
+        let m = card_menu(None, &connected(), ON, true);
         let (vols, enabled) = sub(&m, "Volumes");
         assert!(enabled);
         assert_eq!(labels(vols), ["C: Windows", "E: SanDisk 64GB"]);
         assert_eq!(item(vols, ID_VOLUME_BASE), (true, true));
         assert_eq!(item(vols, ID_VOLUME_BASE + 1), (false, true));
         // Nothing connected: the submenu is there but greyed.
-        assert!(!sub(&card_menu(None, &[], ON), "Volumes").1);
+        assert!(!sub(&card_menu(None, &[], ON, true), "Volumes").1);
     }
 
     #[test]

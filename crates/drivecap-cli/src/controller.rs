@@ -130,6 +130,12 @@ pub enum Input {
     },
     /// How a [`Effect::RequestSnapshot`] went (from the trigger worker).
     HelperResult(HelperOutcome),
+    /// The trigger worker's survey: the NTFS volumes, and the newest daily
+    /// snapshot in the store (unix ms; `None` if none or unreadable).
+    SnapshotSurvey {
+        ntfs: Vec<VolumeId>,
+        newest_daily: Option<u64>,
+    },
     ConfigReloaded(Config),
     Cmd(Command),
 }
@@ -239,6 +245,9 @@ pub struct Controller {
     /// Volumes whose warning crossing this input wants a snapshot of.
     snap_crossed: Vec<VolumeId>,
     helper_status: Option<HelperStatus>,
+    /// NTFS volumes per the trigger worker's survey (`None` until it
+    /// arrives).
+    ntfs: Option<Vec<VolumeId>>,
 }
 
 impl Controller {
@@ -276,6 +285,7 @@ impl Controller {
             snap: SnapshotScheduler::new(now),
             snap_crossed: Vec::new(),
             helper_status: None,
+            ntfs: None,
         };
         c.last_view = c.view(now);
         c.last_alpha = c.alpha(now);
@@ -311,6 +321,7 @@ impl Controller {
                 self.activity(idle_ms, battery_saver, presenting, now, &mut fx);
             }
             Input::HelperResult(outcome) => self.helper_result(outcome, now),
+            Input::SnapshotSurvey { ntfs, newest_daily } => self.survey(ntfs, newest_daily, now),
             // A second launch always means "show me": never hides.
             Input::Relaunched => self.show(ShowReason::Tray, now),
             Input::ConfigReloaded(cfg) => {

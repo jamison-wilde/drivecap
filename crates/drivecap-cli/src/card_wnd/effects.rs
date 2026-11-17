@@ -20,7 +20,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::controller::{AnimRate, Effect, Input};
-use crate::snapshot_trigger::TriggerJob;
+use crate::snapshot_trigger::{TriggerEvent, TriggerJob};
 use crate::{paths, presence, volumes};
 
 /// How often the tick checks `config.json`'s mtime.
@@ -50,7 +50,11 @@ pub fn apply_effects(hwnd: HWND, st: &mut AppState, effects: Vec<Effect>) {
                 log::debug!("poll {root}: queued to the network probe");
                 st.probe.request(id, root);
             }
-            Effect::Rescan => queue.extend(rescan(st)),
+            Effect::Rescan => {
+                // A new disk may be NTFS: the worker re-surveys.
+                st.snapshots.survey();
+                queue.extend(rescan(st));
+            }
             Effect::Redraw => redraw = true,
             Effect::Relayout => relayout = true,
             Effect::SetClickThrough(on) => {
@@ -81,11 +85,14 @@ pub fn apply_effects(hwnd: HWND, st: &mut AppState, effects: Vec<Effect>) {
                     unix_ms,
                 });
             }
-            // CreateProcessW does not pump messages: safe inline.
+            // Deferred like every other process / shell launch.
             Effect::OpenInvestigate {
                 volume,
                 from_warning,
-            } => shell::open_investigate(&volume, from_warning),
+            } => st.deferred.push(WinOp::Investigate {
+                volume,
+                from_warning,
+            }),
             Effect::Quit if st.modal.request_quit() => quit(st),
             Effect::Quit => log::info!("quit deferred until the font dialog closes"),
         }
@@ -136,14 +143,18 @@ fn refresh_presence(st: &mut AppState) -> Vec<Effect> {
     feed(st, Input::Presenting(sample.presenting))
 }
 
-/// The 1 s timer: the presence poll, controller tick, any probe results a
-/// dropped `WM_APP_PROBE_DONE` left behind, and the config mtime check.
+/// The 1 s timer: the presence poll, controller tick, any probe or
+/// trigger results a dropped wake-up post left behind, the config mtime
+/// check, quiet-moment inputs, and a due retry of a busy helper start.
 pub(super) fn on_tick(hwnd: HWND, st: &mut AppState) {
     let mut fx = refresh_presence(st);
     fx.extend(feed(st, Input::Tick));
     fx.extend(probe_samples(st));
+    fx.extend(snapshot_events(st));
     fx.extend(check_config_reload(st));
     fx.extend(check_activity(st));
+    let now = st.clock.now_unix_ms();
+    st.snapshots.tick(now);
     apply_effects(hwnd, st, fx);
 }
 
@@ -170,13 +181,26 @@ fn check_activity(st: &mut AppState) -> Vec<Effect> {
     )
 }
 
-/// `WM_APP_SNAPSHOT_DONE`: every trigger outcome → `HelperResult`.
+/// `WM_APP_SNAPSHOT_DONE`: every trigger event → its input.
 pub(super) fn drain_snapshots(hwnd: HWND, st: &mut AppState) {
-    let mut fx = Vec::new();
-    for outcome in st.snapshots.drain() {
-        fx.extend(feed(st, Input::HelperResult(outcome)));
-    }
+    let fx = snapshot_events(st);
     apply_effects(hwnd, st, fx);
+}
+
+/// Trigger worker events → `HelperResult` / `SnapshotSurvey`.
+fn snapshot_events(st: &mut AppState) -> Vec<Effect> {
+    let now = st.clock.now_unix_ms();
+    let mut fx = Vec::new();
+    for event in st.snapshots.drain(now) {
+        let input = match event {
+            TriggerEvent::Outcome(o) => Input::HelperResult(o),
+            TriggerEvent::Survey { ntfs, newest_daily } => {
+                Input::SnapshotSurvey { ntfs, newest_daily }
+            }
+        };
+        fx.extend(feed(st, input));
+    }
+    fx
 }
 
 /// `WM_APP_PROBE_DONE`: every finished network probe → `Sample`.

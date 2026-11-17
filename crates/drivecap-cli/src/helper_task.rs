@@ -11,7 +11,9 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::TaskScheduler::{IRegisteredTask, ITaskService, TaskScheduler};
+use windows::Win32::System::TaskScheduler::{
+    IRegisteredTask, ITaskService, TASK_STATE_RUNNING, TaskScheduler,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT};
 
@@ -24,11 +26,14 @@ pub const TASK_NAME: &str = "Snapshot";
 
 /// Trait seam: start one run of the elevated snapshot helper.
 pub trait HelperLauncher: Send + Sync {
-    /// Ask the helper to run once. Returns as soon as the run is
-    /// requested; it does not wait for the helper to finish. Blocking COM
-    /// (Task Scheduler service round trip): call it from a worker thread,
-    /// never the UI thread (Task 7).
-    fn run_snapshot(&self) -> DrivecapResult<()>;
+    /// Ask the helper to run once, in one COM session: reads the task's
+    /// state and `LastTaskResult`, and starts it unless an instance is
+    /// already running (the task is `IgnoreNew`, so a `Run` then would be
+    /// silently dropped). Returns as soon as the run is requested; it does
+    /// not wait for the helper to finish. Blocking COM (Task Scheduler
+    /// service round trip): call it from a worker thread, never the UI
+    /// thread.
+    fn run_snapshot(&self) -> DrivecapResult<RunStart>;
 
     /// The task's `LastTaskResult`: how its previous run ended (the
     /// helper's exit code, or a Task Scheduler status such as
@@ -37,17 +42,44 @@ pub trait HelperLauncher: Send + Sync {
     fn last_result(&self) -> DrivecapResult<i32>;
 }
 
+/// What [`HelperLauncher::run_snapshot`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStart {
+    /// A run was started; `last_result` is how the previous one ended.
+    Started { last_result: i32 },
+    /// An instance is running now; nothing was started.
+    AlreadyRunning,
+}
+
+/// Task Scheduler's `SCHED_S_TASK_RUNNING` (`LastTaskResult` while a run
+/// is in progress).
+pub const SCHED_S_TASK_RUNNING: i32 = 0x0004_1301;
+
 /// Production launcher: runs the `\Drivecap\Snapshot` scheduled task.
 #[derive(Default)]
 pub struct Win32TaskLauncher;
 
 impl HelperLauncher for Win32TaskLauncher {
-    fn run_snapshot(&self) -> DrivecapResult<()> {
+    fn run_snapshot(&self) -> DrivecapResult<RunStart> {
         let none = VARIANT::default();
-        // SAFETY: a COM call on a task we own; `none` outlives it.
-        with_task(|task| unsafe { task.Run(&none).map(drop) })?;
-        log::info!(r"helper: started task {TASK_FOLDER}\{TASK_NAME}");
-        Ok(())
+        // SAFETY: COM calls on a task we own; `none` outlives them.
+        let start = with_task(|task| unsafe {
+            let last_result = task.LastTaskResult()?;
+            if task.State()? == TASK_STATE_RUNNING || last_result == SCHED_S_TASK_RUNNING {
+                return Ok(RunStart::AlreadyRunning);
+            }
+            task.Run(&none)?;
+            Ok(RunStart::Started { last_result })
+        })?;
+        match start {
+            RunStart::Started { .. } => {
+                log::info!(r"helper: started task {TASK_FOLDER}\{TASK_NAME}");
+            }
+            RunStart::AlreadyRunning => {
+                log::info!(r"helper: task {TASK_FOLDER}\{TASK_NAME} is already running");
+            }
+        }
+        Ok(start)
     }
 
     fn last_result(&self) -> DrivecapResult<i32> {
@@ -163,13 +195,29 @@ pub(crate) mod test_mocks {
     }
 
     impl HelperLauncher for MockLauncher {
-        fn run_snapshot(&self) -> DrivecapResult<()> {
+        /// A last result of `SCHED_S_TASK_RUNNING` stands for "an instance
+        /// is running": nothing is started.
+        fn run_snapshot(&self) -> DrivecapResult<RunStart> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.outcome(())
+            let last_result = *self.last_result.lock().expect("mock lock");
+            self.outcome(if last_result == SCHED_S_TASK_RUNNING {
+                RunStart::AlreadyRunning
+            } else {
+                RunStart::Started { last_result }
+            })
         }
 
         fn last_result(&self) -> DrivecapResult<i32> {
             self.outcome(*self.last_result.lock().expect("mock lock"))
+        }
+    }
+
+    impl HelperLauncher for std::sync::Arc<MockLauncher> {
+        fn run_snapshot(&self) -> DrivecapResult<RunStart> {
+            self.as_ref().run_snapshot()
+        }
+        fn last_result(&self) -> DrivecapResult<i32> {
+            self.as_ref().last_result()
         }
     }
 }

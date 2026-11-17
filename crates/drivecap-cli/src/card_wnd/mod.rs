@@ -79,7 +79,7 @@ use render::{
 };
 
 use crate::clock::{Clock, SystemClock};
-use crate::config::{Config, FontSpec};
+use crate::config::{Config, FontSpec, VolumeId};
 use crate::controller::{AnimRate, Controller, Effect, Input};
 use crate::error::{DrivecapError, DrivecapResult};
 use crate::helper_task::Win32TaskLauncher;
@@ -124,6 +124,12 @@ enum WinOp {
     Capture,
     Release,
     OpenConfig(PathBuf),
+    /// Start `drivecap-investigate.exe` (a process launch, kept out of the
+    /// borrow like the shell calls).
+    Investigate {
+        volume: VolumeId,
+        from_warning: bool,
+    },
     Shell(shell::ShellOp),
     Popup(popups::PopupOp),
     Destroy,
@@ -215,6 +221,10 @@ impl AppState {
             Box::new(|| {
                 let vols = crate::helper::ntfs_volumes();
                 vols.into_iter().map(|v| v.id).collect()
+            }),
+            Box::new(|v: &VolumeId| {
+                use drivecap_snap::store::{FsStore, SnapStore as _};
+                FsStore::new(paths::snapshot_root()).list(&v.0)
             }),
             poster(hwnd, WM_APP_SNAPSHOT_DONE),
         );
@@ -421,6 +431,10 @@ fn run_op(hwnd: HWND, op: WinOp) {
         },
         WinOp::Release => unsafe { warn_on_err!(ReleaseCapture()) },
         WinOp::OpenConfig(path) => effects::open_config(hwnd, &path),
+        WinOp::Investigate {
+            volume,
+            from_warning,
+        } => shell::open_investigate(&volume, from_warning),
         WinOp::Shell(op) => shell::run(hwnd, op),
         WinOp::Popup(op) => popups::run(hwnd, op),
         WinOp::Destroy => unsafe { warn_on_err!(DestroyWindow(hwnd)) },

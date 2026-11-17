@@ -33,11 +33,14 @@ fn main() {
     let path = proof_path();
     let before = modified(&path);
     let started = Instant::now();
-    if let Err(e) = Win32TaskLauncher.run_snapshot() {
-        eprintln!("FAIL: run_snapshot: {e}");
-        std::process::exit(1);
-    }
-    println!("run_snapshot returned Ok in {:?}", started.elapsed());
+    let start = match Win32TaskLauncher.run_snapshot() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("FAIL: run_snapshot: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("run_snapshot returned {start:?} in {:?}", started.elapsed());
     while modified(&path) == before {
         if started.elapsed() > Duration::from_secs(15) {
             eprintln!("FAIL: {} not rewritten within 15 s", path.display());

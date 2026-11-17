@@ -75,9 +75,10 @@ pub(super) fn queue_menu(st: &mut AppState, pt: POINT, row: Option<usize>) {
     });
     let snooze = menu::snooze_spec(&view, row.as_ref().map(|r| r.index));
     let connected = st.ctl.connected_volumes();
+    let worst_ok = st.ctl.can_investigate_worst();
     let nodes = match &row {
-        Some(r) => menu::card_menu(Some(r), &connected, snooze),
-        None => menu::tray_menu(&connected, snooze),
+        Some(r) => menu::card_menu(Some(r), &connected, snooze, worst_ok),
+        None => menu::tray_menu(&connected, snooze, worst_ok),
     };
     st.deferred.push(WinOp::Shell(ShellOp::Menu(MenuOp {
         pt,
