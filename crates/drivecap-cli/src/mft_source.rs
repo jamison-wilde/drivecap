@@ -85,7 +85,8 @@ pub struct NtfsVolumeData {
 impl NtfsVolumeData {
     /// Decode an `NTFS_VOLUME_DATA_BUFFER`, refusing sizes no NTFS volume
     /// has (powers of two; sector 512–64 KiB; cluster ≥ sector and ≤
-    /// [`CHUNK_BYTES`]; record 512 B–64 KiB).
+    /// [`CHUNK_BYTES`]; record 512 B–64 KiB). A record larger than a cluster is
+    /// "not supported" (`format /A:512` volumes).
     pub fn parse(buf: &[u8]) -> DrivecapResult<Self> {
         let bad = |what: &str| DrivecapError::Config(format!("NTFS volume data: {what}"));
         if buf.len() < NTFS_VOLUME_DATA_LEN {
@@ -114,6 +115,14 @@ impl NtfsVolumeData {
         }
         if !pow2_in(d.record_size, 512, 65_536) {
             return Err(bad("record size"));
+        }
+        if d.record_size > d.bytes_per_cluster {
+            // Chunks and extents are cluster-aligned; a record bigger than
+            // a cluster could straddle them and be lost silently.
+            return Err(DrivecapError::Config(format!(
+                "volume not supported: {} B MFT records on {} B clusters",
+                d.record_size, d.bytes_per_cluster
+            )));
         }
         if d.mft_valid_bytes < u64::from(d.record_size) || (d.mft_valid_bytes >> 62) != 0 {
             return Err(bad("MFT length"));
@@ -204,6 +213,7 @@ pub fn each_record(
     f: &mut dyn FnMut(u64, &mut [u8]),
 ) {
     let rs = u64::from(record_size);
+    debug_assert_eq!(mft_offset % rs, 0, "chunk starts mid-record");
     for (i, rec) in buf.chunks_exact_mut(record_size as usize).enumerate() {
         let start = mft_offset + i as u64 * rs;
         if start + rs > mft_valid_bytes {
@@ -280,8 +290,8 @@ impl Win32MftSource {
         }
         let handle = open_handle(volume_device, GENERIC_READ, FILE_FLAGS_AND_ATTRIBUTES(0))?;
         let mut vd = [0u8; 128];
-        ioctl(raw(&handle), FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut vd)?;
-        let data = NtfsVolumeData::parse(&vd)?;
+        let n = ioctl(raw(&handle), FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut vd)?;
+        let data = NtfsVolumeData::parse(&vd[..n.min(vd.len())])?;
         let mut src = Win32MftSource {
             handle,
             data,
@@ -557,6 +567,16 @@ mod tests {
             }
         );
         assert_eq!(d.geometry().record_size, 1024);
+    }
+
+    #[test]
+    fn records_larger_than_a_cluster_are_not_supported() {
+        // `format /A:512`: 1 KiB records on 512 B clusters would straddle
+        // chunk and extent boundaries and be lost silently.
+        let e = NtfsVolumeData::parse(&volume_data(512, 512, 1024, 1 << 20, 1)).unwrap_err();
+        assert!(e.to_string().contains("not supported"), "{e}");
+        assert!(NtfsVolumeData::parse(&volume_data(512, 1024, 1024, 1 << 20, 1)).is_ok());
+        assert!(NtfsVolumeData::parse(&volume_data(4096, 4096, 4096, 1 << 20, 1)).is_ok());
     }
 
     #[test]
