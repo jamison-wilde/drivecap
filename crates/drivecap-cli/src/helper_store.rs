@@ -90,6 +90,11 @@ pub const SID_TRUSTED_INSTALLER: &str =
 pub const HELPER_EXIT_STORE_REFUSED: i32 = 0x4443_0001;
 const _: () = assert!(HELPER_EXIT_STORE_REFUSED > 0xFFFF);
 
+/// Exit code of `drivecap helper` when it cannot own its single-instance
+/// mutex (the name is squatted by another object, or its DACL denies
+/// SYSTEM): "DC" + 0002. The run is refused rather than unguarded.
+pub const HELPER_EXIT_INSTANCE_REFUSED: i32 = 0x4443_0002;
+
 /// Rights that let a holder replace or re-permission a directory's
 /// children without being able to write the directory's own data:
 /// checked on `%ProgramData%`, where users may legitimately add folders.

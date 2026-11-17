@@ -15,14 +15,14 @@ use super::{
 use crate::clock::SystemClock;
 use crate::error::DrivecapResult;
 use crate::helper_store::{
-    self, HELPER_EXIT_STORE_REFUSED, HelperFsStore, ensure_store_subdir, is_sid_string,
-    read_store_file, requests_dir_sddl, snapshots_dir_sddl, take_request, verify_requests_dir,
-    verify_store_dir,
+    self, HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED, HelperFsStore,
+    ensure_store_subdir, is_sid_string, read_store_file, requests_dir_sddl, snapshots_dir_sddl,
+    take_request, verify_requests_dir, verify_store_dir,
 };
 use crate::log::{self as drivecap_log, LogLevel};
 use crate::mft_source::{MftSource, Win32MftSource, volume_device_path};
 use crate::paths;
-use crate::single_instance::{self, Instance};
+use crate::single_instance::{self, Exclusive};
 use crate::snapshot_requests::request_order_key;
 use crate::volumes::{self, VolumeSource as _, Win32Volumes};
 
@@ -65,12 +65,9 @@ fn production(level: LogLevel) -> i32 {
     };
     drivecap_log::init_helper(level, Some(log_file));
     log::info!("helper {} starting", env!("CARGO_PKG_VERSION"));
-    let _guard = match single_instance::acquire(HELPER_MUTEX) {
-        Instance::Primary(h) => h,
-        Instance::Secondary => {
-            log::info!("helper: another helper is running; exiting");
-            return 0;
-        }
+    let _guard = match guard(single_instance::acquire_strict(HELPER_MUTEX)) {
+        Ok(h) => h,
+        Err(code) => return code,
     };
     let owner = match load_owner(&paths::owner_json()) {
         Ok(o) => o,
@@ -99,6 +96,26 @@ fn production(level: LogLevel) -> i32 {
     let out = run_with(&store, queue.as_ref(), &owner, MIN_SNAPSHOT_INTERVAL_SECS);
     log_outcome(&out);
     0
+}
+
+/// The helper's run guard, failing closed (ADR-0005): `Err(exit code)`
+/// unless this process owns [`HELPER_MUTEX`]. Another helper running
+/// exits 0; a name that cannot be owned (squatted by another object type,
+/// or a DACL denying SYSTEM) exits [`HELPER_EXIT_INSTANCE_REFUSED`], never
+/// "run anyway". Both are logged at warn: a squat and a real second run
+/// look the same from the task's side.
+fn guard(acquired: Exclusive) -> Result<std::os::windows::io::OwnedHandle, i32> {
+    match acquired {
+        Exclusive::Acquired(h) => Ok(h),
+        Exclusive::Running => {
+            log::warn!("helper: {HELPER_MUTEX} is held (another helper running?); exiting");
+            Err(0)
+        }
+        Exclusive::Failed(e) => {
+            log::warn!("helper: cannot own {HELPER_MUTEX} ({e}); refusing to run");
+            Err(HELPER_EXIT_INSTANCE_REFUSED)
+        }
+    }
 }
 
 fn refuse(e: &crate::error::DrivecapError) -> i32 {
@@ -339,11 +356,11 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
         }
     };
     drivecap_log::init_helper(level, Some(log_file));
-    let _guard = match single_instance::acquire(HELPER_MUTEX) {
-        Instance::Primary(h) => h,
-        Instance::Secondary => {
-            println!("another helper is running");
-            return 1;
+    let _guard = match guard(single_instance::acquire_strict(HELPER_MUTEX)) {
+        Ok(h) => h,
+        Err(code) => {
+            println!("helper mutex not acquired (exit {code:#x}); see helper.log");
+            return code.max(1);
         }
     };
     let want = normalize_mount(&dev.mount);
@@ -472,6 +489,18 @@ mod tests {
         let home = std::env::var("USERPROFILE").unwrap();
         assert!(listed.eq_ignore_ascii_case(&home), "{listed} vs {home}");
         assert!(!listed.contains('%'), "expanded: {listed}");
+    }
+
+    #[test]
+    fn helper_guard_fails_closed() {
+        let e = windows::core::Error::from(windows::core::HRESULT(0x8007_0006u32 as i32));
+        assert_eq!(
+            guard(Exclusive::Failed(e)).unwrap_err(),
+            HELPER_EXIT_INSTANCE_REFUSED
+        );
+        assert_eq!(guard(Exclusive::Running).unwrap_err(), 0);
+        let name = format!(r"Local\Drivecap-Test-{}-guard", std::process::id());
+        assert!(guard(single_instance::acquire_strict(&name)).is_ok());
     }
 
     #[test]
