@@ -9,12 +9,13 @@ use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use drivecap_snap::snapshot::{SnapError, SnapMeta, Snapshot};
 use drivecap_snap::store::{
     FsStore, PruneOutcome, SnapStore, TEMP_SUFFIX, snapshot_file_name, volume_dir_name,
 };
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, FILETIME, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_MODE, FileDispositionInfo,
@@ -40,8 +41,10 @@ const DELETE: u32 = 0x0001_0000;
 ///
 /// `Ok(text)` when read and deleted. `Err(why)` otherwise: a link, a
 /// directory or an unopenable entry is left in place; a plain file over
-/// [`MAX_REQUEST_BYTES`] or not UTF-8 is deleted unread.
-pub fn take_request(path: &Path) -> Result<String, String> {
+/// [`MAX_REQUEST_BYTES`], not UTF-8, or created more than
+/// [`REQUEST_MAX_AGE_SECS`] before `now` (stale: acting on it would label
+/// a later snapshot with an old reason) is deleted unread.
+pub fn take_request(path: &Path, now: SystemTime) -> Result<String, String> {
     let h = OwnedHandle::open(
         path,
         GENERIC_READ | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -54,7 +57,13 @@ pub fn take_request(path: &Path) -> Result<String, String> {
     check_file_identity(info.dwFileAttributes, info.nNumberOfLinks)
         .map_err(|m| format!("{m}; left in place"))?;
     let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-    let body = if size > MAX_REQUEST_BYTES as u64 {
+    let created = filetime_to_system(info.ftCreationTime);
+    let body = if is_stale(created, now) {
+        Err(format!(
+            "stale (created over {} h ago); deleted unread",
+            REQUEST_MAX_AGE_SECS / 3600
+        ))
+    } else if size > MAX_REQUEST_BYTES as u64 {
         Err(format!(
             "{size} bytes (limit {MAX_REQUEST_BYTES}); deleted unread"
         ))
@@ -64,6 +73,26 @@ pub fn take_request(path: &Path) -> Result<String, String> {
     };
     delete_on_close(h.0).map_err(|e| format!("delete failed ({e})"))?;
     body
+}
+
+/// Request files older than this are discarded unread.
+pub const REQUEST_MAX_AGE_SECS: u64 = 6 * 3600;
+
+/// Created more than [`REQUEST_MAX_AGE_SECS`] before `now`. A creation
+/// time after `now` (clock moved back) is not stale. The time is the
+/// user's to set, so this only ever drops the user's own request.
+fn is_stale(created: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(created)
+        .is_ok_and(|age| age.as_secs() > REQUEST_MAX_AGE_SECS)
+}
+
+/// A `FILETIME` (100 ns ticks since 1601) as a `SystemTime`.
+fn filetime_to_system(ft: FILETIME) -> SystemTime {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let since_1601 = std::time::Duration::from_nanos(ticks.saturating_mul(100));
+    let unix = since_1601.saturating_sub(std::time::Duration::from_secs(EPOCH_DIFF_SECS));
+    SystemTime::UNIX_EPOCH + unix
 }
 
 /// Read at most `max + 1` bytes from `h` (one more than allowed, so a file
@@ -302,10 +331,37 @@ mod tests {
         let p = dir.path().join("1.json");
         std::fs::write(&p, br#"{"volumes":[],"reason":"daily"}"#).unwrap();
         assert_eq!(
-            take_request(&p).unwrap(),
+            take_request(&p, SystemTime::now()).unwrap(),
             r#"{"volumes":[],"reason":"daily"}"#
         );
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn stale_request_is_deleted_unread() {
+        use std::os::windows::fs::FileTimesExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::write(&p, br#"{"volumes":[],"reason":"warning"}"#).unwrap();
+        let now = SystemTime::now();
+        let old = now - std::time::Duration::from_secs(REQUEST_MAX_AGE_SECS + 60);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(old))
+            .unwrap();
+        drop(f);
+        let why = take_request(&p, now).unwrap_err();
+        assert!(why.contains("stale"), "{why}");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn request_age_comes_from_its_creation_time() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let max = REQUEST_MAX_AGE_SECS;
+        assert!(!is_stale(t(1_000), t(1_000 + max)));
+        assert!(is_stale(t(1_000), t(1_000 + max + 1)));
+        // Created "in the future" (clock moved back): not stale.
+        assert!(!is_stale(t(9_000), t(1_000)));
     }
 
     #[test]
@@ -315,7 +371,7 @@ mod tests {
         std::fs::write(&victim, b"keep").unwrap();
         let p = dir.path().join("1.json");
         std::fs::hard_link(&victim, &p).unwrap();
-        let why = take_request(&p).unwrap_err();
+        let why = take_request(&p, SystemTime::now()).unwrap_err();
         assert!(why.contains("hard links"), "{why}");
         assert!(p.exists());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
@@ -326,7 +382,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("1.json");
         std::fs::write(&p, vec![b' '; MAX_REQUEST_BYTES + 1]).unwrap();
-        let why = take_request(&p).unwrap_err();
+        let why = take_request(&p, SystemTime::now()).unwrap_err();
         assert!(why.contains("deleted unread"), "{why}");
         assert!(!p.exists());
     }
@@ -336,7 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("1.json");
         std::fs::create_dir(&p).unwrap();
-        assert!(take_request(&p).is_err());
+        assert!(take_request(&p, SystemTime::now()).is_err());
         assert!(p.is_dir());
     }
 
@@ -346,7 +402,7 @@ mod tests {
         let p = dir.path().join("1.json");
         std::fs::write(&p, b"{}").unwrap();
         let _writer = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-        assert!(take_request(&p).is_err());
+        assert!(take_request(&p, SystemTime::now()).is_err());
         assert!(p.exists());
     }
 

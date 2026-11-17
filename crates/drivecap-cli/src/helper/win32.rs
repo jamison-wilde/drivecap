@@ -329,7 +329,8 @@ impl RequestQueue for Win32RequestQueue {
             log::warn!("helper: {ignored} entries in requests are not request files; left alone");
         }
         names.sort();
-        take_in_order(names, &mut |n: &str| take_request(&self.dir.join(n)))
+        let now = std::time::SystemTime::now();
+        take_in_order(names, &mut |n: &str| take_request(&self.dir.join(n), now))
     }
 }
 

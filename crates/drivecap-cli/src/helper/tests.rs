@@ -162,6 +162,10 @@ impl Harness {
     }
 
     fn run(&self, queue: &Queue) -> HelperOutcome {
+        self.run_with(queue)
+    }
+
+    fn run_with(&self, queue: &dyn RequestQueue) -> HelperOutcome {
         let src_for = |guid: &str| -> DrivecapResult<Box<dyn MftSource>> {
             self.opened.borrow_mut().push(guid.to_string());
             if self.fail_open.contains(&guid) {
@@ -214,6 +218,57 @@ fn helper_drains_requests_and_dedups() {
     }
     assert_eq!(out.taken.len(), 2);
     assert!(out.failed.is_empty());
+}
+
+/// A queue whose files arrive in batches: each `take` returns the next
+/// one (as if written while the helper was busy), then nothing.
+struct Arriving {
+    batches: RefCell<std::collections::VecDeque<Queue>>,
+    takes: std::cell::Cell<usize>,
+}
+
+impl Arriving {
+    fn of(batches: Vec<Queue>) -> Self {
+        Arriving {
+            batches: RefCell::new(batches.into()),
+            takes: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl RequestQueue for Arriving {
+    fn take(&self) -> Vec<(String, Result<String, String>)> {
+        self.takes.set(self.takes.get() + 1);
+        self.batches
+            .borrow_mut()
+            .pop_front()
+            .map(|q| q.take())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn requests_arriving_during_a_run_are_drained_before_it_ends() {
+    let h = Harness::new();
+    let q = Arriving::of(vec![
+        Queue::of(&[(&[C], Reason::Daily)]),
+        Queue::of(&[(&[DEV], Reason::Warning)]),
+    ]);
+    let out = h.run_with(&q);
+    assert_eq!(out.requests_accepted, 2);
+    assert_eq!(h.snaps(C).len(), 1);
+    assert_eq!(h.snaps(DEV)[0].reason, Reason::Warning);
+    assert_eq!(q.takes.get(), 3, "rescanned until empty");
+}
+
+#[test]
+fn rescans_stop_after_four_passes() {
+    let h = Harness::new();
+    let batch = || Queue::of(&[(&[C], Reason::Request)]);
+    let q = Arriving::of((0..10).map(|_| batch()).collect());
+    let out = h.run_with(&q);
+    assert_eq!(q.takes.get(), MAX_REQUEST_PASSES);
+    assert_eq!(out.requests_accepted, MAX_REQUEST_PASSES);
 }
 
 #[test]

@@ -35,7 +35,7 @@ use crate::config::VolumeId;
 use crate::error::{DrivecapError, DrivecapResult};
 use crate::helper_store::is_sid_string;
 use crate::mft_source::MftSource;
-use crate::snapshot_requests::validate_request;
+use crate::snapshot_requests::{reason_rank, validate_request};
 use crate::volumes::DRIVE_FIXED;
 use drivecap_snap::privacy::is_other_user_profile;
 
@@ -49,6 +49,8 @@ pub use win32::{main, ntfs_volumes};
 pub const MIN_SNAPSHOT_INTERVAL_SECS: i64 = 120;
 /// Request files read per run; any beyond wait for the next run.
 pub const MAX_REQUESTS_PER_RUN: usize = 256;
+/// Times one run re-scans `requests\` for files written while it ran.
+pub const MAX_REQUEST_PASSES: usize = 4;
 /// Per-volume budget (review I-2): an MFT with more record slots than
 /// this (16 Mi, about 4× a 550 GB system drive's 3.7 Mi) is "not
 /// supported" and fails only that volume, so a hostile or huge volume
@@ -161,13 +163,42 @@ pub struct HelperOutcome {
 /// Drain the requests, snapshot each wanted volume once, prune, report.
 /// `src_for` opens a volume's MFT by GUID path. One volume failing (or
 /// panicking) never stops the others.
+///
+/// Requests written while a pass runs (the tray app cannot start a second
+/// instance meanwhile) are taken by a re-scan of the queue: up to
+/// [`MAX_REQUEST_PASSES`] passes, stopping at the first empty one. A
+/// volume already tried this run is then rate-limited as usual.
 pub fn run(
     store: &dyn SnapStore,
     src_for: &dyn Fn(&str) -> DrivecapResult<Box<dyn MftSource>>,
     env: &HelperEnv<'_>,
 ) -> HelperOutcome {
     let mut out = HelperOutcome::default();
-    let wanted = wanted_volumes(env, &mut out);
+    for _ in 0..MAX_REQUEST_PASSES {
+        let seen = out.requests_accepted + out.requests_rejected;
+        let wanted = wanted_volumes(env, &mut out);
+        if out.requests_accepted + out.requests_rejected == seen {
+            break;
+        }
+        snapshot_pass(store, src_for, env, wanted, &mut out);
+    }
+    let now = (env.clock.now_unix_ms() / 1000) as i64;
+    let pruned = store.prune(now);
+    for w in &pruned.clock {
+        log::warn!("helper: retention held back, the clock looks wrong: {w:?}");
+    }
+    out.pruned = pruned.deleted;
+    out
+}
+
+/// One pass of [`run`]: snapshot each of `wanted` unless rate-limited.
+fn snapshot_pass(
+    store: &dyn SnapStore,
+    src_for: &dyn Fn(&str) -> DrivecapResult<Box<dyn MftSource>>,
+    env: &HelperEnv<'_>,
+    wanted: Vec<(&NtfsVolume, Reason)>,
+    out: &mut HelperOutcome,
+) {
     let now = (env.clock.now_unix_ms() / 1000) as i64;
     for (vol, reason) in wanted {
         if recently_tried(store, env.attempts, &vol.id, now, env.min_interval_secs) {
@@ -210,12 +241,6 @@ pub fn run(
             }
         }
     }
-    let pruned = store.prune(now);
-    for w in &pruned.clock {
-        log::warn!("helper: retention held back, the clock looks wrong: {w:?}");
-    }
-    out.pruned = pruned.deleted;
-    out
 }
 
 /// Validated, deduplicated `(volume, reason)` pairs from the queue, in
@@ -250,17 +275,6 @@ fn wanted_volumes<'v>(
         }
     }
     wanted
-}
-
-/// Which reason a deduplicated volume keeps: a warning snapshot is what
-/// "open from a warning" shows; a daily feeds the day-over-day series;
-/// a plain request only needs a fresh snapshot.
-fn reason_rank(r: Reason) -> u8 {
-    match r {
-        Reason::Warning => 2,
-        Reason::Daily => 1,
-        Reason::Request => 0,
-    }
 }
 
 /// The volume's newest snapshot or last attempt is under `min_secs` old.

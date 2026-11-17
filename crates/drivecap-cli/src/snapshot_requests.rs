@@ -118,6 +118,17 @@ pub fn request_file_name(unix_ms: u64) -> String {
     format!("{unix_ms}.json")
 }
 
+/// Which reason wins when requests for one volume are merged: a warning
+/// snapshot is what "open from a warning" shows; a daily feeds the
+/// day-over-day series; a plain request only needs a fresh snapshot.
+pub fn reason_rank(r: Reason) -> u8 {
+    match r {
+        Reason::Warning => 2,
+        Reason::Daily => 1,
+        Reason::Request => 0,
+    }
+}
+
 /// Name attempts [`write_request_file`] makes before giving up.
 const WRITE_ATTEMPTS: u64 = 16;
 
