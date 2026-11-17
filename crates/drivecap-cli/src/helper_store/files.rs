@@ -113,7 +113,7 @@ fn read_capped(h: &OwnedHandle, max: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Mark the file behind `h` for deletion when its last handle closes.
-fn delete_on_close(h: HANDLE) -> DrivecapResult<()> {
+pub(crate) fn delete_on_close(h: HANDLE) -> DrivecapResult<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: `info` is a valid FILE_DISPOSITION_INFO of the size passed.
     unsafe {

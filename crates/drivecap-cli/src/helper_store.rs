@@ -405,7 +405,7 @@ fn verify_dir(dir: &Path, policy: &AclPolicy) -> DrivecapResult<()> {
 
 /// Owner and DACL of `dir`, opened without following a reparse point;
 /// refused when it is a junction or not a directory.
-fn dir_owner_and_dacl(dir: &Path) -> DrivecapResult<(String, Vec<AceInfo>)> {
+pub(crate) fn dir_owner_and_dacl(dir: &Path) -> DrivecapResult<(String, Vec<AceInfo>)> {
     let refuse = |m: String| DrivecapError::Config(format!("store {}: {m}", dir.display()));
     let h = OwnedHandle::open(
         dir,
@@ -546,7 +546,7 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 /// Owner SID and DACL entries of an open handle. A NULL DACL (everyone
 /// has full access) is reported as an allow-everything ACE so the check
 /// rejects it.
-fn owner_and_dacl(h: HANDLE) -> DrivecapResult<(String, Vec<AceInfo>)> {
+pub(crate) fn owner_and_dacl(h: HANDLE) -> DrivecapResult<(String, Vec<AceInfo>)> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
@@ -574,7 +574,7 @@ fn owner_and_dacl(h: HANDLE) -> DrivecapResult<(String, Vec<AceInfo>)> {
 
 /// # Safety
 /// `owner` and `dacl` (if non-null) must point at a live descriptor.
-unsafe fn read_owner_and_aces(
+pub(crate) unsafe fn read_owner_and_aces(
     owner: PSID,
     dacl: *mut ACL,
 ) -> DrivecapResult<(String, Vec<AceInfo>)> {
@@ -615,10 +615,10 @@ unsafe fn read_owner_and_aces(
 }
 
 /// A file handle closed on drop.
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl OwnedHandle {
-    fn open(
+    pub(crate) fn open(
         path: &Path,
         access: u32,
         share: windows::Win32::Storage::FileSystem::FILE_SHARE_MODE,
@@ -640,7 +640,7 @@ impl OwnedHandle {
         Ok(Self(h))
     }
 
-    fn info(&self) -> DrivecapResult<BY_HANDLE_FILE_INFORMATION> {
+    pub(crate) fn info(&self) -> DrivecapResult<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: valid handle; `info` is a writable out-param.
         unsafe { GetFileInformationByHandle(self.0, &mut info)? };

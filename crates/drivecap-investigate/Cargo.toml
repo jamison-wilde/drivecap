@@ -34,9 +34,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
 ] }
 
-# No build.rs: drivecap-cli's winres resources (PerMonitorV2 manifest,
-# icon, version info) reach this exe through the lib's link directives; a
-# second resource file would collide (CVT1100 duplicate VERSION).
+# build.rs gives this exe its own version info, icon and DPI manifest;
+# drivecap-cli's resource links into drivecap.exe only.
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 # Lint gate: deny warnings and clippy::all at build time. Pedantic is
 # held at `allow` because `warnings = "deny"` in [lints.rust] captures

@@ -4,7 +4,7 @@ Orientation for AI coding tools working in this repo.
 
 ## Project
 
-**Drivecap** — a Rust Windows tray app that watches volume free space and shows a small, always-on-top, never-focus-stealing card with escalating, debounced, snoozable warnings. Split out of exbar; plumbing (DPI, dark mode, logging, error type) is copied, not shared. See `README.md` for user-facing details and `docs/superpowers/specs/2026-11-15-drivecap-design.md` for the design.
+**Drivecap** — a Rust Windows tray app that watches volume free space and shows a small, always-on-top, never-focus-stealing card with escalating, debounced, snoozable warnings, plus a "Where did the space go?" window built from snapshots that an on-demand SYSTEM helper takes. Split out of exbar; plumbing (DPI, dark mode, logging, error type) is copied, not shared. See `README.md` for user-facing details, `docs/superpowers/specs/2026-11-15-drivecap-design.md` for the design and `docs/superpowers/specs/2026-11-16-drivecap-investigate-design.md` for the investigate feature.
 
 ## Layout
 
@@ -12,13 +12,13 @@ Orientation for AI coding tools working in this repo.
 drivecap/
 ├── Cargo.toml                          # workspace
 ├── crates/
-│   ├── drivecap-cli/                   # lib + bin (one binary)
-│       ├── Cargo.toml                  # [lints.rust]/[clippy]/[rustdoc] gates
-│       ├── build.rs                    # winres version metadata + PerMonitorV2 DPI manifest
+│   ├── drivecap-cli/                   # lib + bin: drivecap.exe (tray app, helper, MSI subcommands)
+│       ├── Cargo.toml                  # [lints.rust]/[clippy]/[rustdoc] gates; feature `dev-helper` (never shipped)
+│       ├── build.rs                    # winres version metadata + PerMonitorV2 DPI manifest, linked into the drivecap bin only
 │       ├── src/
 │       │   ├── lib.rs                  # Crate-level rustdoc + pub mod declarations
 │       │   ├── bin/
-│       │   │   └── drivecap.rs         # CLI entry: `run` (default), `status`, `helper` (elevated snapshot helper)
+│       │   │   └── drivecap.rs         # CLI entry: `run` (default), `status`, `helper` (elevated snapshot helper); hidden MSI-only `install-task`, `uninstall-task`, `remove-autostart`
 │       │   ├── theme.rs                # DPI scale, uncached dark-mode read
 │       │   ├── log.rs                  # LogLevel + FileLogger (log crate) → %TEMP%\drivecap.log
 │       │   ├── error.rs                # DrivecapError + DrivecapResult
@@ -50,12 +50,18 @@ drivecap/
 │       │   ├── helper.rs               # `drivecap helper` core: drain requests, snapshot, prune (+ helper/win32.rs glue, helper/tests.rs)
 │       │   ├── mft_source.rs           # MftSource seam + Win32MftSource raw $MFT reader (4 MiB streaming)
 │       │   ├── snapshot_requests.rs    # Pure request-file format + validation
+│       │   ├── snapshot_sched.rs       # Pure snapshot triggers: daily quiet moment, warning crossings, helper status
+│       │   ├── snapshot_trigger.rs     # Worker thread: write a request file, start the helper task
+│       │   ├── install.rs              # `install-task`/`uninstall-task` pure core: task XML + SDDLs, read-back checks, exe-location policy, owner.json (+ install/task.rs COM registration, install/store.rs no-follow tree delete + store recreate, install/win32.rs orchestration)
+│       │   ├── autostart.rs            # Owner's HKCU Run value: written by the app on first run, stale 0.1.0 value replaced
 │       │   └── helper_proof.rs         # `dev-helper` feature only: ADR-0004 elevation proof
 │       └── wix/
 │           └── main.wxs                # WiX v4-schema installer definition (built with WiX v7)
-│   └── drivecap-snap/                  # Pure snapshot core: mft (record parser), tree (+ tree/nodes.rs), privacy, snapshot, store, compare, classify
+│   ├── drivecap-snap/                  # Pure snapshot core: mft (record parser), tree (+ tree/nodes.rs), privacy, snapshot, store, compare, classify
+│   └── drivecap-investigate/           # bin: drivecap-investigate.exe, the egui "Where did the space go?" window (Changes / Map / Files); own build.rs resource; feature `dev` (never shipped)
 ├── scripts/
-│   ├── build-msi.sh                    # invokes `wix build`
+│   ├── build-msi.sh                    # builds both exes (release, no dev features), checks `helper --once` is rejected, invokes `wix build`
+│   ├── dev-register-helper-task.ps1    # dev-only: register / verify (-VerifyOnly) / unregister the helper task for a local build
 │   ├── doc-check.sh                    # RUSTDOCFLAGS="-D warnings" cargo doc gate
 │   └── extract-changelog.sh            # release-notes extraction from CHANGELOG.md
 ├── docs/adrs/                          # architectural decision records
@@ -68,12 +74,12 @@ drivecap/
 
 All commands assume `cargo` is on PATH (`export PATH="$HOME/.cargo/bin:$PATH"` in git-bash).
 
-- **Build:** `cargo build --release -p drivecap-cli`
+- **Build:** `cargo build --release --workspace` (`drivecap.exe` + `drivecap-investigate.exe`)
 - **Run unit tests:** `cargo test` (one module: `cargo test -p drivecap-cli <module>::`)
 - **Run:** `./target/release/drivecap.exe [run|status] [--log-level error|warn|info|debug|trace]` — `run` is the default when no subcommand is given
 - **Build MSI:** `./scripts/build-msi.sh` → `target/wix/drivecap-<version>-x64.msi` (requires WiX v7 — see "MSI installer")
 - **Doc gate:** `./scripts/doc-check.sh` — runs `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`
-- **Pre-push gate:** `cargo fmt && cargo clippy --all-targets && cargo test && ./scripts/doc-check.sh` — all four must pass (helper work: also `cargo clippy --all-targets -p drivecap-cli --features dev-helper` and `cargo test -p drivecap-cli --features dev-helper`)
+- **Pre-push gate:** `cargo fmt && cargo clippy --all-targets && cargo test && ./scripts/doc-check.sh` — all four must pass (also `cargo clippy --all-targets -p drivecap-cli --features dev-helper` and `cargo clippy --all-targets -p drivecap-investigate --features dev`; helper work: `cargo test -p drivecap-cli --features dev-helper`)
 - **Helper live checks (elevated):** `cargo build --profile devopt -p drivecap-cli --features dev-helper`, then `target\devopt\drivecap.exe helper --once C:\ --store-root <repo>\tmp\helper-store-live`. The `dev-helper` feature (`--proof`, `--once`, `--store-root`) is never in a shipped build.
 
 ## Architecture
@@ -92,9 +98,9 @@ Win32 surfaces that tests need to control sit behind traits held as `Box<dyn Tra
 
 Logging goes through the `log` crate. `FileLogger` in `log.rs` is the sink; verbosity comes from `--log-level` (default `info`).
 
-### Packaging (ADR-0003)
+### Packaging and the helper (ADR-0004, ADR-0005; ADR-0003 superseded)
 
-Per-user MSI (no UAC) installs to `%LOCALAPPDATA%\Drivecap\`, writes the Run key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Drivecap = "[INSTALLDIR]drivecap.exe" run`, and adds a Start Menu shortcut (args `run`).
+Per-machine MSI (one UAC prompt) installs both exes to `C:\Program Files\Drivecap\` and, through `drivecap.exe install-task` run as SYSTEM, recreates the protected `%ProgramData%\Drivecap\` store and registers the `\Drivecap\Snapshot` task (SYSTEM, highest, no triggers, action exactly `"<exe>" helper`). The unelevated tray app writes a request file to `requests\` and starts the task (`helper_task`); the helper snapshots, prunes and exits. The app writes its own `HKCU\…\Run\Drivecap` value for the owner on first run (`autostart`); the MSI writes no per-user registry.
 
 ## Gotchas
 
@@ -109,9 +115,14 @@ Per-user MSI (no UAC) installs to `%LOCALAPPDATA%\Drivecap\`, writes the Run key
 - **Never take focus**: the card is `WS_POPUP` with `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (+ `WS_EX_TRANSPARENT` while click-through). Only call `SetForegroundWindow`/`SetFocus` before `TrackPopupMenu` (required for menu dismissal) and for `ChooseFontW`.
 - **DPI**: the PerMonitorV2 manifest in `build.rs` is applied before any user code runs. All UI pixel values pass through `theme::scale(px, dpi)` (× `config.scale_pct / 100`) — no hardcoded pixels.
 - **Dark mode**: all colours come from the light/dark palette, chosen by `theme::read_dark_mode()` — never assume dark. The read is uncached so a theme switch repaints correctly; read it once per repaint, not per element.
-- **State directory**: persisted state lives under `~/.drivecap/` (`config.json`, `position.json`); the log is `%TEMP%\drivecap.log`. Don't add state files elsewhere.
+- **State directory**: persisted user state lives under `~/.drivecap/` (`config.json`, `position.json`); the log is `%TEMP%\drivecap.log`. Don't add state files elsewhere. Machine state (snapshots, requests, `owner.json`, `helper.log`) lives in `%ProgramData%\Drivecap\`, created only by the installer and the helper.
 - **`WM_CLOSE` is the shutdown path**: the MSI's `util:CloseApplication` sends `WM_CLOSE` to the card, waits up to `Timeout` (unset → the 5 s default) for it to exit, then terminates it — `TerminateProcess="500"` is the exit code given to `TerminateProcess`, not a wait in ms. `WM_CLOSE` and `Effect::Quit` share one handler (save `position.json`, `DestroyWindow`, `WM_DESTROY` → `PostQuitMessage(0)`) — keep it fast and never prompt or block in it.
 - **Card state re-entrancy**: `card_wnd`'s `AppState` is a `RefCell` in `GWLP_USERDATA`, reached only via `with_state`. Calls that re-enter the wndproc with handled messages (`ShowWindow`, `SetCapture`/`ReleaseCapture`, `DestroyWindow`, `ShellExecuteW`, `TrackPopupMenu`, `ChooseFontW`) go through a deferred `WinOp`, never inline while the state is borrowed.
+- **The helper runs as SYSTEM: treat its inputs as hostile** (ADR-0005). Everything under `%ProgramData%\Drivecap\` is opened no-follow and checked on the handle (owner SY/BA, DACL, link count, reparse point). The helper takes no arguments in a shipped build (`helper_rejects_any_extra_argument`); never add a task-action argument or a `$(ArgN)` placeholder. As SYSTEM, `%TEMP%` is the user-writable `C:\Windows\Temp`: the helper logs only to `helper.log` in the store, and `install-task` / `uninstall-task` only to stdout (the MSI log).
+- **Task and store security descriptors are set at creation, never after**: `install-task` creates the `\Drivecap` folder with `CreateFolder(name, sddl)` and registers the task with its SDDL and `TASK_DONT_ADD_PRINCIPAL_ACE` (owner BA, protected `P` DACL, the owner gets GR / GR GX), then reads both back. Without `P` the folder inherits Authenticated Users write from the root folder.
+- **Dev features never ship**: `drivecap-cli`'s `dev-helper` (`helper --proof/--once/--store-root`) and `drivecap-investigate`'s `dev` (`--store-root`). `build-msi.sh` builds with no features and refuses to package unless `drivecap.exe helper --once C:\` exits 2. A dev task registration (`scripts/dev-register-helper-task.ps1`) against a user-writable exe is a user→SYSTEM hole: `-Unregister` right after testing.
+- **Install folder is pinned**: `InstallDir` is a private MSI property reset by a SetDirectory action, and `install-task` refuses any exe that is not `<Program Files>\Drivecap\drivecap.exe` or whose file, folder or any ancestor is writable by a non-admin.
+- **Resources per exe**: each exe carries its own winres resource. `drivecap-cli/build.rs` compiles its resource in a child run and links it with `rustc-link-arg-bin=drivecap`, because winres's own `rustc-link-lib` would carry it through the lib into `drivecap-investigate.exe` and collide with that exe's VERSION resource (CVT1100).
 - **Never reuse exbar's UpgradeCode**: drivecap's MSI UpgradeCode is `F04B1403-DE21-41D0-9AB5-3C30AA482CAD`, fixed forever. Reusing exbar's would make one product's installer uninstall the other.
 
 ## Logging
@@ -127,11 +138,14 @@ cat "$TEMP/drivecap.log"
 Defined in `crates/drivecap-cli/wix/main.wxs` (WiX v4 schema), built by `./scripts/build-msi.sh`, which invokes `wix build` directly (`cargo-wix` generates WiX v3 templates and can't drive WiX v7).
 
 The MSI:
-- **Per-user install** (`Scope="perUser"`) to `%LOCALAPPDATA%\Drivecap\` — no UAC prompt
-- **Run key** at `HKCU\...\Run\Drivecap` so drivecap auto-starts at login
-- **Start Menu shortcut** so users can re-launch it
-- **Post-install launch** via the "Launch Drivecap now" checkbox (WixShellExec, no args → `run` default)
-- **`util:CloseApplication`** shuts down a running `drivecap.exe` before file replacement on upgrade/uninstall
+- **Per-machine install** (`Scope="perMachine"`, one UAC prompt) of `drivecap.exe` and `drivecap-investigate.exe` to `[ProgramFiles64Folder]Drivecap` (private `InstallDir`, pinned). 0.1.0 was per-user: users uninstall it first (no cross-scope upgrade)
+- **Owner** = MSI `UserSID` (the installing account), passed as `install-task --owner-sid [UserSID]`
+- **Custom actions** (`WixQuietExec`, stdout → MSI log): `DrivecapInstallTask` (deferred, SYSTEM, `Return="check"`; install, repair, upgrade) with `DrivecapRollbackTask` (rollback of a first install only → `uninstall-task`); `DrivecapUninstallTask` (deferred, SYSTEM, uninstall only, not during an upgrade's removal); `DrivecapRemoveAutostart` (immediate, as the user, uninstall only). Debug with `msiexec /i <msi> /l*v tmp\install.log` and search for `install-task:`
+- **No HKCU writes**: the app writes its own Run value on first run (`autostart`); the shortcut's KeyPath is HKLM
+- **Start Menu shortcut** (all users) so users can re-launch it
+- **Post-install launch** via the "Launch Drivecap now" checkbox (WixShellExec from the unelevated UI process, no args → `run` default)
+- **Repair** stays enabled (no `ARPNOREPAIR`): it recreates the store and task, the fix for "snapshot store is insecure"
+- **`util:CloseApplication`** shuts down a running `drivecap.exe` (tray or helper) and `drivecap-investigate.exe` before file replacement on upgrade/uninstall
 
 WiX v7 install (one-time per machine):
 ```

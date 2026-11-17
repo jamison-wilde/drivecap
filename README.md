@@ -49,8 +49,11 @@ tight, and stays out of your way the rest of the time.
   shows `?` instead of freezing anything.
 - **Tray icon.** Its colour shows the worst drive at a glance. Click it
   to see every drive.
-- Light and dark mode, high-DPI and multi-monitor aware. Per-user install,
-  no admin rights, starts at login.
+- **Where did the space go?** Right-click the card or the tray icon to see
+  what grew since the last warning, yesterday or last week, a map of the
+  whole drive, and its largest files. See [below](#where-did-the-space-go).
+- Light and dark mode, high-DPI and multi-monitor aware. Asks for admin
+  rights once, at install; never again while you use it. Starts at login.
 
 ## Screenshots
 
@@ -94,24 +97,86 @@ tight, and stays out of your way the rest of the time.
 
 ## Install
 
-1. Download `drivecap-<version>-x64.msi` from the
+1. **Upgrading from 0.1.0?** Uninstall it first (**Settings → Apps →
+   Drivecap → Uninstall**). 0.1.0 was installed for your account only;
+   this version installs for the machine and does not replace it. Your
+   settings in `~/.drivecap/` are kept.
+2. Download `drivecap-<version>-x64.msi` from the
    [latest release](https://github.com/jamison-wilde/drivecap/releases/latest).
-2. Run it. Drivecap installs to `%LOCALAPPDATA%\Drivecap\` (no admin
-   prompt), starts at login, adds a Start Menu shortcut, and offers to
-   launch right away.
+3. Run it and accept the one admin (UAC) prompt. Drivecap installs to
+   `C:\Program Files\Drivecap\`, adds a Start Menu shortcut, and offers to
+   launch right away. On its first run it adds itself to your account's
+   startup programs.
 
-Uninstall from **Settings → Apps**. Your settings in `~/.drivecap/` are
-kept.
+The account that runs the installer is Drivecap's **owner**: the only
+account that can ask for snapshots and read them. If you install with
+"Run as different user", or type another account's admin password into
+the UAC prompt, that other account becomes the owner.
+
+Uninstall from **Settings → Apps**. It removes the snapshot helper and its
+snapshots; your settings in `~/.drivecap/` are kept. If the window ever
+says the snapshot store is insecure, **repair** the install (Control
+Panel → Programs and Features → Drivecap → Repair, or run the MSI again).
 
 > The MSI isn't code-signed yet, so Windows SmartScreen may ask you to
 > confirm before it runs.
+
+## Where did the space go?
+
+Right-click the card (on a drive's row, for that drive) or the tray icon
+and pick **Where did the space go?**. A window opens with three views of
+the drive, built from *snapshots*: a record of how much space each folder
+takes, taken once a day at a quiet moment, whenever a drive crosses a
+warning level, and when you press **Refresh**.
+
+- **Changes** (the default): how much free space the drive lost since the
+  last warning, yesterday or last week, and which folders grew or shrank.
+  Space the folders don't account for is shown as *unattributed*, so the
+  numbers always add up.
+- **Map**: the whole drive as a treemap (click a box to zoom in) with an
+  expandable size tree underneath.
+- **Files**: the largest files, optionally grouped by type or category.
+
+Rows are tagged **likely safe** (build output, caches, temp files, old
+installers in Downloads), **check first** (things that may hold work, such
+as worktrees, Downloads, emulator and VM images) or **system / won't
+shrink by itself**. Untagged means unknown, never "safe". Double-click a
+row or box, or right-click it, to open it in Explorer or copy its path.
+**Nothing in Drivecap deletes anything**: you decide what to remove.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/investigate-changes.png" alt="Changes view: what grew on C: since yesterday" width="400"><br><sub>Changes</sub></td>
+    <td align="center"><img src="docs/images/investigate-map.png" alt="Map view: treemap and size tree of C:" width="400"><br><sub>Map</sub></td>
+    <td align="center"><img src="docs/images/investigate-files.png" alt="Files view: the largest files on C:" width="400"><br><sub>Files</sub></td>
+  </tr>
+</table>
+
+**How snapshots are taken.** Measuring every folder quickly means reading
+the drive's NTFS file table (the MFT) directly, which needs admin rights.
+The installer registers a scheduled task, `\Drivecap\Snapshot`, that runs
+`drivecap.exe helper` as SYSTEM. It has no schedule of its own: Drivecap (the
+tray app, or Refresh in the window) starts it, only your account may
+start it, and nobody else may change it. The helper reads file names, sizes and dates from the file
+table of your fixed internal NTFS drives (never file contents), writes a
+snapshot, and exits within seconds. It never changes, moves or deletes
+your files.
+
+**Where snapshots live, and privacy.** Snapshots are kept for eight weeks
+in `C:\ProgramData\Drivecap\snapshots\`, readable only by you (the owner),
+administrators and SYSTEM. The helper sees every account's files, but
+other accounts' profile folders are recorded only as one "Other users"
+total, never by name. Requests from the tray app go through
+`C:\ProgramData\Drivecap\requests\`, where you can add files but not read,
+list or delete them. The helper's log is `C:\ProgramData\Drivecap\helper.log`
+(administrators only).
 
 ## Using it
 
 | Where | What |
 |---|---|
 | Tray icon, left-click | Show the card with every drive, even while presenting. Click again to hide it (a pinned card stays). |
-| Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch, including drives mounted in a folder such as `C:\dev`), Font…, Edit config.json, Quit drivecap |
+| Tray icon, right-click | Where did the space go? (the worst drive), Snooze ▸, Volumes ▸ (pick which drives to watch, including drives mounted in a folder such as `C:\dev`), Font…, Edit config.json, Quit drivecap |
 | Card header countdown (`42s`) | Time until the next free-space check. Click it to check every drive now. |
 | Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
 | Card header **Zz** | Snooze every drive that needs attention and hide the card (the title reads "Snoozed"; nothing else shows until the snooze ends, then anything that still applies shows once; "until next threshold" ends at the next crossing, or after 1 h if nothing was at risk). Click again to wake them. |
@@ -119,7 +184,7 @@ kept.
 | Card header ⚙ | Snooze length, font, edit config, quit |
 | Card header chevron | Switch between all drives and warned drives only |
 | Row **Zz** | Snooze just that drive |
-| Right-click a row | Snooze ▸, Hide this volume, Volumes ▸, Font…, Edit config.json, Quit |
+| Right-click a row | Where did the space go? (that drive), Snooze ▸, Hide this volume, Volumes ▸, Font…, Edit config.json, Quit |
 | Drag the header | Move the card. The position is remembered per monitor. |
 
 When something needs attention, the card fades in, holds for a few
@@ -179,7 +244,7 @@ installer, [WiX v7](https://wixtoolset.org/) with the Util and UI
 extensions.
 
 ```bash
-cargo build --release -p drivecap-cli          # target/release/drivecap.exe
+cargo build --release --workspace              # target/release/drivecap.exe + drivecap-investigate.exe
 cargo test
 ./scripts/build-msi.sh                         # target/wix/drivecap-<version>-x64.msi
 ```
@@ -195,9 +260,11 @@ The README images are rendered by the real drawing code:
 
 ## How it's built
 
-Drivecap is a single Rust binary that uses the Win32 API directly
-(`windows` crate, GDI and layered windows). It has no UI framework and no
-web view. Every decision about when to warn, when to fade and what to
+The tray app and the snapshot helper are one Rust binary, `drivecap.exe`,
+that uses the Win32 API directly (`windows` crate, GDI and layered
+windows), with no UI framework and no web view. The "Where did the space
+go?" window is a separate, short-lived `drivecap-investigate.exe` (egui),
+so the resident tray app stays small. Every decision about when to warn, when to fade and what to
 draw lives in plain, unit-tested modules. Thin Win32 layers only carry
 those decisions out. See [`CLAUDE.md`](CLAUDE.md) for the module map and
 [`docs/adrs/`](docs/adrs/) for the design decisions.

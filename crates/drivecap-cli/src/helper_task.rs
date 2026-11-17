@@ -134,12 +134,12 @@ fn map_task_error(e: windows::core::Error) -> DrivecapError {
 /// `CoInitializeEx` reports `RPC_E_CHANGED_MODE` there and the existing
 /// apartment is used as is; any other thread joins the MTA for the
 /// scope's lifetime.
-struct ComScope {
+pub(crate) struct ComScope {
     owns_init: bool,
 }
 
 impl ComScope {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         // SAFETY: no pointers; balanced in Drop on the same thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self {

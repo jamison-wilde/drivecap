@@ -23,7 +23,7 @@ Everything the helper finds there is treated as hostile until it is checked on a
   - A squatter's pre-planted file keeps its own owner and explicit ACEs under a reset parent, so the per-file check is required.
   - `helper.log` is appended and truncated in place, `owner.json` only read: neither is ever renamed (a SYSTEM rename is a move primitive).
   - Files the helper writes whole (snapshots, `attempts.json`) go to a fresh temp file that is then renamed by handle, only inside the verified admin-only tree (`Drivecap\`, `snapshots\`), where no other account can plant, swap or link a name; that is the same reason path opens there are safe.
-- **Installer (Task 11):**
+- **Installer (`drivecap install-task`, `install/store.rs`; it deletes and recreates):**
   - Before use, delete any pre-existing `%ProgramData%\Drivecap\` tree without following links (no traversal into junctions; links are deleted as links), then recreate it with the SDDLs above. Alternatively, recursively reset the owner and DACL of every child.
   - Repair and reinstall do the same, which is how a squatted store is fixed.
 - **Requests:**

@@ -499,6 +499,7 @@ dependencies = [
  "egui_extras",
  "log",
  "windows",
+ "winres",
 ]
 
 [[package]]

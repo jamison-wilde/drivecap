@@ -66,6 +66,11 @@
 //!   quiet moment, at warning crossings (pure).
 //! - [`snapshot_trigger`] — worker thread that writes a request file and
 //!   starts the helper task.
+//! - [`install`] — `drivecap install-task` / `uninstall-task`, run by the
+//!   per-machine MSI as SYSTEM: the protected store, `owner.json` and the
+//!   task with its security descriptors.
+//! - [`autostart`] — the owner's `HKCU\…\Run\Drivecap` value, written by
+//!   the app itself (the per-machine MSI writes no per-user registry).
 //!
 //! ## Where to read next
 //!
@@ -74,6 +79,7 @@
 //!   `windows = 0.61` quirks.
 
 pub mod alerts;
+pub mod autostart;
 pub mod card_wnd;
 pub mod clock;
 pub mod config;
@@ -86,6 +92,7 @@ pub mod helper;
 pub mod helper_proof;
 pub mod helper_store;
 pub mod helper_task;
+pub mod install;
 pub mod layout;
 pub mod log;
 pub mod menu;

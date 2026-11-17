@@ -44,7 +44,7 @@ use drivecap_snap::privacy::is_other_user_profile;
 mod win32;
 #[cfg(feature = "dev-helper")]
 pub use win32::DevOnce;
-pub use win32::{main, ntfs_volumes};
+pub use win32::{main, ntfs_volumes, profile_list_path};
 
 /// A volume's newest snapshot must be at least this old before the
 /// helper takes another (any reason).

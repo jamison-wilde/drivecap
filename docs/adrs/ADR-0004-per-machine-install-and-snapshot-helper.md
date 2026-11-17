@@ -20,20 +20,20 @@
   - Folder: `O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;<owner>)`.
   - Owner is BA, never the user: an owner implicitly holds `WRITE_DAC`. BA rather than SY because an elevated admin can stamp BA without `SeRestorePrivilege`, and BA is deny-only in an unelevated token.
   - `P` is required. Observed without it: the folder inherited `(A;CIID;FW;;;AU)` from the root task folder.
-  - The effective SD is read back and asserted (owner SY or BA, protected DACL, nothing beyond GR, or GR GX on the task, for anyone else): `dev-register-helper-task.ps1 -VerifyOnly`, and Task 11's custom action.
-  - Task 11 creates the folder with its SDDL (`CreateFolder(name, sddl)`) and registers with the `sddl` argument of `RegisterTaskDefinition`, so neither exists unprotected. The dev script still has a brief window after `Register-ScheduledTask`, harmless because that ACE is container-inherit only.
+  - The effective SD is read back and asserted (owner SY or BA, protected DACL, nothing beyond GR, or GR GX on the task, for anyone else): `dev-register-helper-task.ps1 -VerifyOnly`, and `drivecap install-task` (`install/task.rs`), which also checks the action, principal and settings.
+  - `install-task` deletes any existing `Drivecap` folder (tasks and subfolders too), creates it with its SDDL (`CreateFolder(name, sddl)`) and registers with the `sddl` argument of `RegisterTask` and `TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE`, so neither exists unprotected. The dev script still has a brief window after `Register-ScheduledTask`, harmless because that ACE is container-inherit only.
 
 ## Hard rules
 
 1. **The exe location is admin-only writable: the exe, its folder (DLL planting) and every ancestor.**
-   - Task 11 pins `INSTALLDIR` to `[ProgramFiles64Folder]Drivecap`: a private property, reset by a type-51 action.
-   - It walks the owner and DACL of each of those before registering, and fails the install otherwise.
+   - The MSI pins the folder to `[ProgramFiles64Folder]Drivecap`: `InstallDir` is a private property (not settable from the command line), reset by a type-35 SetDirectory action. `install-task` independently refuses an exe that is not `<Program Files>Drivecapdrivecap.exe` (64-bit known folder).
+   - `install-task` walks the owner and DACL of each of those (and refuses a reparse point among them) before touching the store or the task, and fails the install otherwise.
    - The dev script walks them too and refuses without `-AllowUserWritable`. A dev registration is a user→SYSTEM hole: `-Unregister` right after testing.
 2. **The action is exactly `"<INSTALLDIR>drivecap.exe" helper`.**
    - No `$(ArgN)` placeholders in Command, Arguments or WorkingDirectory: `Run(params)` substitutes them into a SYSTEM process.
    - `helper` rejects extra argv (test `helper_rejects_any_extra_argument`).
    - `-VerifyOnly` requires exactly one Exec action with Arguments exactly `helper`.
-   - If Task 11 generates the XML in Rust, a unit test asserts it contains no `$(Arg`.
+   - The XML is generated in Rust (`install::task_registration`); `task_xml_contains_owner_sid_and_system_principal` asserts it contains no `$(Arg`.
 
 ## Proof (2026-11-16)
 

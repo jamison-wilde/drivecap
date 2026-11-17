@@ -3,14 +3,19 @@
 //! Three subcommands:
 //!
 //! - `drivecap run` — production (and the default when no subcommand is
-//!   given). Started by the MSI's `HKCU\…\Run\Drivecap` entry at login
-//!   and by the Start Menu shortcut. Calls `FreeConsole()` immediately so
+//!   given). Started by the owner's `HKCU\…\Run\Drivecap` value at login
+//!   (written by the app itself on its first run, [`autostart`]) and by
+//!   the Start Menu shortcut. Calls `FreeConsole()` immediately so
 //!   launches never flash a console window.
 //! - `drivecap status` — diagnostic. Prints the volumes table to the
 //!   console and exits.
 //! - `drivecap helper` — the elevated snapshot helper, started on demand
 //!   by the `\Drivecap\Snapshot` scheduled task (ADR-0004); never run by
 //!   hand in production.
+//!
+//! Hidden, for the per-machine MSI only: `install-task --owner-sid <SID>`
+//! and `uninstall-task` (as SYSTEM: the store, `owner.json`, the task;
+//! see [`install`]), and `remove-autostart` (as the user, at uninstall).
 //!
 //! The runtime modules live in the `drivecap_cli` library crate; this
 //! binary only orchestrates them.
@@ -32,6 +37,7 @@ use clap::{Parser, Subcommand};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
 
 use drivecap_cli::alerts::{Zone, zone_for};
+use drivecap_cli::autostart;
 use drivecap_cli::card_wnd;
 use drivecap_cli::config::Config;
 use drivecap_cli::helper;
@@ -39,6 +45,7 @@ use drivecap_cli::helper;
 use drivecap_cli::helper_proof;
 #[cfg(feature = "dev-helper")]
 use drivecap_cli::helper_store;
+use drivecap_cli::install;
 use drivecap_cli::log::{self as drivecap_log, LogLevel};
 use drivecap_cli::model::format_free;
 use drivecap_cli::paths;
@@ -91,6 +98,20 @@ enum Cmd {
         #[arg(long, value_name = "DIR", requires = "once")]
         store_root: Option<std::path::PathBuf>,
     },
+    /// MSI only (deferred, as SYSTEM): recreate the protected store and
+    /// owner.json, register the helper task (ADR-0004, ADR-0005)
+    #[command(hide = true)]
+    InstallTask {
+        /// The owner: the installing account (MSI UserSID)
+        #[arg(long, value_name = "SID")]
+        owner_sid: String,
+    },
+    /// MSI only (uninstall, rollback; as SYSTEM): remove the task and store
+    #[command(hide = true)]
+    UninstallTask,
+    /// MSI only (uninstall, as the user): remove our login Run value
+    #[command(hide = true)]
+    RemoveAutostart,
 }
 
 fn main() {
@@ -98,6 +119,18 @@ fn main() {
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::Run => run(cli.log_level),
         Cmd::Status => status(),
+        Cmd::InstallTask { owner_sid } => {
+            install::init_stdout_log();
+            std::process::exit(report("install-task", install::install(&owner_sid)));
+        }
+        Cmd::UninstallTask => {
+            install::init_stdout_log();
+            std::process::exit(report("uninstall-task", install::uninstall()));
+        }
+        Cmd::RemoveAutostart => {
+            // Never fails the uninstall: a leftover Run value is harmless.
+            report("remove-autostart", autostart::remove());
+        }
         #[cfg(feature = "dev-helper")]
         Cmd::Helper {
             proof,
@@ -133,11 +166,24 @@ fn run(level: LogLevel) {
             return;
         }
     };
+    autostart::on_start();
     match card_wnd::run() {
         Ok(()) => log::info!("drivecap exiting"),
         Err(e) => {
             log::error!("drivecap stopped: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Print the outcome of an MSI subcommand to stdout (`WixQuietExec`
+/// copies it into the install log) and return its exit code.
+fn report(what: &str, r: drivecap_cli::error::DrivecapResult<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("{what}: FAILED: {e}");
+            1
         }
     }
 }
@@ -257,6 +303,19 @@ mod tests {
         assert_eq!(once.as_deref(), Some(r"C:\dev"));
         assert_eq!(store_root, Some(std::path::PathBuf::from(r"C:\x")));
         assert!(Cli::try_parse_from(["drivecap", "helper", "--store-root", r"C:\x"]).is_err());
+    }
+
+    #[test]
+    fn install_task_needs_an_owner_sid_and_takes_nothing_else() {
+        let args = ["drivecap", "install-task", "--owner-sid", "S-1-5-21-1"];
+        let cli = Cli::try_parse_from(args).expect("parses");
+        assert!(
+            matches!(cli.cmd, Some(Cmd::InstallTask { owner_sid }) if owner_sid == "S-1-5-21-1")
+        );
+        assert!(Cli::try_parse_from(["drivecap", "install-task"]).is_err());
+        assert!(Cli::try_parse_from(["drivecap", "uninstall-task", "x"]).is_err());
+        let cli = Cli::try_parse_from(["drivecap", "remove-autostart"]).expect("parses");
+        assert!(matches!(cli.cmd, Some(Cmd::RemoveAutostart)));
     }
 
     #[test]
