@@ -492,6 +492,8 @@ pub mod test_mocks {
         pub records: Vec<(u64, Vec<u8>)>,
         /// Fail `read_records` with this message.
         pub fail: Option<String>,
+        /// What `record_count` reports.
+        pub record_count: Option<u64>,
     }
 
     impl MftSource for MockMft {
@@ -507,6 +509,10 @@ pub mod test_mocks {
                 f(*i, r);
             }
             Ok(())
+        }
+
+        fn record_count(&self) -> Option<u64> {
+            self.record_count
         }
     }
 }

@@ -36,6 +36,8 @@ use crate::error::{DrivecapError, DrivecapResult};
 use crate::helper_store::is_sid_string;
 use crate::mft_source::MftSource;
 use crate::snapshot_requests::validate_request;
+use crate::volumes::DRIVE_FIXED;
+use drivecap_snap::privacy::is_other_user_profile;
 
 mod win32;
 #[cfg(feature = "dev-helper")]
@@ -47,9 +49,15 @@ pub use win32::main;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: i64 = 120;
 /// Request files read per run; any beyond wait for the next run.
 pub const MAX_REQUESTS_PER_RUN: usize = 256;
-/// Most record slots reserved up front (64 Mi; a 500 GB system drive has
-/// about 4 Mi); a larger MFT still works, growing as it is read.
-const MAX_RESERVED_RECORDS: u64 = 1 << 26;
+/// Per-volume budget (review I-2): an MFT with more record slots than
+/// this (16 Mi, about 4× a 550 GB system drive's 3.7 Mi) is "not
+/// supported" and fails only that volume, so a hostile or huge volume
+/// cannot exhaust the SYSTEM helper's memory.
+pub const MAX_VOLUME_RECORDS: u64 = 16 << 20;
+/// Name bytes the tree may hold for one volume (folders and large files).
+const NAME_BUDGET_BYTES: usize = 256 << 20;
+/// Extension-record bytes the tree may hold for one volume.
+const EXT_BUDGET_BYTES: usize = 64 << 20;
 /// Files smaller than this keep no name in memory and are never listed
 /// as top files (keeps C: well under the memory budget).
 const TOP_FILE_FLOOR_BYTES: u64 = 1 << 20;
@@ -97,6 +105,17 @@ pub struct HelperEnv<'a> {
     pub owner: &'a Owner,
     /// Normally [`MIN_SNAPSHOT_INTERVAL_SECS`].
     pub min_interval_secs: i64,
+    /// When each volume was last attempted (failed attempts included).
+    pub attempts: &'a dyn AttemptLog,
+}
+
+/// Seam over the per-volume "last attempt" record (ADR-0002), so a volume
+/// whose snapshot fails is rate-limited like one that succeeds.
+pub trait AttemptLog {
+    /// When the volume was last attempted, Unix seconds.
+    fn last(&self, volume_id: &str) -> Option<i64>;
+    /// Record an attempt at `at_unix`.
+    fn record(&self, volume_id: &str, at_unix: i64);
 }
 
 /// One volume snapshotted.
@@ -151,15 +170,17 @@ pub fn run(
     let wanted = wanted_volumes(env, &mut out);
     let now = (env.clock.now_unix_ms() / 1000) as i64;
     for (vol, reason) in wanted {
-        if recently_snapshotted(store, &vol.id, now, env.min_interval_secs) {
+        if recently_tried(store, env.attempts, &vol.id, now, env.min_interval_secs) {
             log::info!(
-                "helper: {} was snapshotted under {} s ago; skipped",
-                vol.mount,
+                "helper: {} was tried under {} s ago; skipped",
+                vol.id.0,
                 env.min_interval_secs
             );
             out.rate_limited.push(vol.id.clone());
             continue;
         }
+        // Recorded first, so a run that dies mid-volume still counts.
+        env.attempts.record(&vol.id.0, now);
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             take_snapshot(store, src_for, env, vol, reason, now)
         }));
@@ -242,13 +263,39 @@ fn reason_rank(r: Reason) -> u8 {
     }
 }
 
-/// The volume's newest snapshot is under `min_secs` old (one dated in the
-/// future counts as recent: a clock problem must not unlock a burst).
-fn recently_snapshotted(store: &dyn SnapStore, id: &VolumeId, now: i64, min_secs: i64) -> bool {
-    store
-        .list(&id.0)
-        .last()
-        .is_some_and(|m| now.saturating_sub(m.taken_unix) < min_secs)
+/// The volume's newest snapshot or last attempt is under `min_secs` old
+/// (a future date counts as recent: a clock problem must not unlock a
+/// burst).
+fn recently_tried(
+    store: &dyn SnapStore,
+    attempts: &dyn AttemptLog,
+    id: &VolumeId,
+    now: i64,
+    min_secs: i64,
+) -> bool {
+    let snapped = store.list(&id.0).last().map(|m| m.taken_unix);
+    [snapped, attempts.last(&id.0)]
+        .into_iter()
+        .flatten()
+        .any(|t| now.saturating_sub(t) < min_secs)
+}
+
+/// `mount`, unless it lies inside another account's profile
+/// (`C:\Users\bob\…` or a `Windows.old` profile): then the volume
+/// GUID path, so the snapshot never names another user (review M-6).
+pub fn safe_mount_label(mount: &str, volume_id: &str, owner_profile: Option<&str>) -> String {
+    let trimmed = mount.trim_end_matches('\\');
+    let mut prefix = String::new();
+    for part in trimmed.split('\\') {
+        if !prefix.is_empty() {
+            prefix.push('\\');
+        }
+        prefix.push_str(part);
+        if is_other_user_profile(&prefix, owner_profile) {
+            return volume_id.to_string();
+        }
+    }
+    mount.to_string()
 }
 
 fn take_snapshot(
@@ -260,18 +307,19 @@ fn take_snapshot(
     now: i64,
 ) -> DrivecapResult<VolumeReport> {
     let started = Instant::now();
+    let mount = safe_mount_label(&vol.mount, &vol.id.0, env.owner.profile.as_deref());
     let mut src = src_for(&vol.id.0)?;
     let opts = BuildOpts {
         owner_profile: env.owner.profile.clone(),
         owner_sid: env.owner.sid.clone(),
         ..BuildOpts::default()
     };
-    let (tree, stats) = read_tree(src.as_mut(), &vol.mount, &opts)?;
+    let (tree, stats) = read_tree(src.as_mut(), &mount, &opts)?;
     let (total, free) = (env.space)(vol)
-        .ok_or_else(|| DrivecapError::Config(format!("free space of {} unavailable", vol.mount)))?;
+        .ok_or_else(|| DrivecapError::Config(format!("free space of {} unavailable", vol.id.0)))?;
     let report = VolumeReport {
         id: vol.id.clone(),
-        mount: vol.mount.clone(),
+        mount: mount.clone(),
         reason,
         millis: started.elapsed().as_millis(),
         records: stats.records,
@@ -283,7 +331,7 @@ fn take_snapshot(
     let snap = Snapshot {
         version: SNAPSHOT_VERSION,
         volume_id: vol.id.0.clone(),
-        mount: vol.mount.clone(),
+        mount,
         taken_unix: now,
         reason,
         volume_total: total,
@@ -312,13 +360,28 @@ fn read_tree(
     opts: &BuildOpts,
 ) -> DrivecapResult<(drivecap_snap::tree::VolumeTree, ReadStats)> {
     let (geo, bytes_per_sector) = src.geometry()?;
+    let unsupported = |why: String| DrivecapError::Config(format!("volume not supported: {why}"));
+    let slots = src.record_count().unwrap_or(MAX_VOLUME_RECORDS);
+    if slots > MAX_VOLUME_RECORDS {
+        return Err(unsupported(format!(
+            "{slots} MFT records (limit {MAX_VOLUME_RECORDS})"
+        )));
+    }
     let mut builder = TreeBuilder::new(mount);
     builder.set_file_name_floor(TOP_FILE_FLOOR_BYTES);
-    if let Some(n) = src.record_count() {
-        builder.reserve(n.min(MAX_RESERVED_RECORDS) as usize);
+    builder.set_budget(NAME_BUDGET_BYTES, EXT_BUDGET_BYTES);
+    if src.record_count().is_some() {
+        builder
+            .try_reserve(slots as usize)
+            .map_err(|e| unsupported(format!("cannot reserve {slots} records: {e}")))?;
     }
     let mut stats = ReadStats::default();
+    let mut past_end = false;
     src.read_records(&mut |index, rec| {
+        if index >= slots {
+            past_end = true;
+            return;
+        }
         stats.records += 1;
         if apply_fixups(rec, bytes_per_sector).is_err() {
             stats.torn += 1;
@@ -330,16 +393,42 @@ fn read_tree(
             Err(_) => stats.unparsed += 1,
         }
     })?;
+    if past_end {
+        return Err(unsupported(format!("records beyond the {slots} announced")));
+    }
+    if builder.over_budget() {
+        return Err(unsupported("over the per-volume memory budget".into()));
+    }
     Ok((builder.finish(opts), stats))
 }
 
-/// `(id, mount, file system name)` of each connected local volume → the
-/// NTFS ones (any other file system is never snapshotted).
-pub fn ntfs_only(candidates: Vec<(VolumeId, String, Option<String>)>) -> Vec<NtfsVolume> {
+/// A connected local volume, as enumerated, before [`ntfs_only`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Its GUID path.
+    pub id: VolumeId,
+    /// Its mount path.
+    pub mount: String,
+    /// `GetVolumeInformationW` file system name.
+    pub fs: Option<String>,
+    /// `GetDriveTypeW` result.
+    pub drive_type: u32,
+    /// On a USB bus.
+    pub usb: bool,
+}
+
+/// The snapshottable volumes: NTFS on a fixed, non-USB disk. A removable
+/// or USB volume's MFT is whatever its owner wrote, so SYSTEM never parses
+/// it (review I-2); requests naming one are refused like any unknown
+/// volume, and the window shows it as "not supported".
+pub fn ntfs_only(candidates: Vec<Candidate>) -> Vec<NtfsVolume> {
     candidates
         .into_iter()
-        .filter(|(_, _, fs)| fs.as_deref() == Some("NTFS"))
-        .map(|(id, mount, _)| NtfsVolume { id, mount })
+        .filter(|c| c.fs.as_deref() == Some("NTFS") && c.drive_type == DRIVE_FIXED && !c.usb)
+        .map(|c| NtfsVolume {
+            id: c.id,
+            mount: c.mount,
+        })
         .collect()
 }
 

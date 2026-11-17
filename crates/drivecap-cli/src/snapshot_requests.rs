@@ -24,7 +24,7 @@ pub const MAX_REQUEST_BYTES: usize = 4096;
 /// Most volumes one request may name.
 pub const MAX_REQUEST_VOLUMES: usize = 32;
 /// Longest piece of a rejected value quoted in an error (and so the log).
-const QUOTE_MAX: usize = 80;
+const QUOTE_MAX: usize = 64;
 
 /// A validated request: known NTFS volumes (canonical ids, no duplicates)
 /// and why they are wanted.
@@ -52,10 +52,11 @@ pub enum RequestError {
     /// Names more than [`MAX_REQUEST_VOLUMES`] volumes.
     #[error("request names {0} volumes (limit {MAX_REQUEST_VOLUMES})")]
     TooManyVolumes(usize),
-    /// Names a volume that is not a connected NTFS volume (unknown GUID,
-    /// another file system, or not a volume GUID path at all). Carries
-    /// the value, escaped and shortened for the log.
-    #[error("not a known NTFS volume: {0}")]
+    /// Names a volume the helper does not snapshot: not supported (unknown
+    /// GUID, another file system, a removable or USB disk, or not a volume
+    /// GUID path at all). Carries the value, escaped and shortened for the
+    /// log.
+    #[error("volume not supported (fixed NTFS disks only): {0}")]
     UnknownVolume(String),
 }
 
@@ -67,9 +68,10 @@ struct RawRequest {
     reason: Reason,
 }
 
-/// Parse and check a request file's text against the NTFS volumes the
-/// helper enumerated (`known_ntfs`). GUIDs match case-insensitively; the
-/// result carries the `known_ntfs` spelling, each volume once.
+/// Parse and check a request file's text against the volumes the helper
+/// snapshots (`known_ntfs`: fixed NTFS disks it enumerated itself). GUIDs
+/// match case-insensitively; the result carries the `known_ntfs`
+/// spelling, each volume once.
 pub fn validate_request(
     raw: &str,
     known_ntfs: &[VolumeId],

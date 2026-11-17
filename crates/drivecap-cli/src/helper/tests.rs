@@ -8,6 +8,20 @@ use drivecap_snap::store::test_mocks::MemStore;
 use super::*;
 use crate::clock::test_mocks::MockClock;
 use crate::mft_source::test_mocks::MockMft;
+use crate::volumes::{DRIVE_FIXED, DRIVE_REMOVABLE};
+
+/// In-memory [`AttemptLog`].
+#[derive(Default)]
+struct MemAttempts(RefCell<std::collections::HashMap<String, i64>>);
+
+impl AttemptLog for MemAttempts {
+    fn last(&self, id: &str) -> Option<i64> {
+        self.0.borrow().get(id).copied()
+    }
+    fn record(&self, id: &str, at_unix: i64) {
+        self.0.borrow_mut().insert(id.to_string(), at_unix);
+    }
+}
 use crate::snapshot_requests::request_json;
 
 const C: &str = r"\\?\Volume{4c1b2a3d-1111-2222-3333-444455556666}\";
@@ -104,7 +118,7 @@ fn records() -> Vec<(u64, Vec<u8>)> {
     ]
 }
 
-fn mock(fail: Option<&str>) -> Box<dyn MftSource> {
+fn mock(fail: Option<&str>, record_count: Option<u64>) -> Box<dyn MftSource> {
     Box::new(MockMft {
         geo: VolumeGeometry {
             bytes_per_cluster: 4096,
@@ -113,6 +127,7 @@ fn mock(fail: Option<&str>) -> Box<dyn MftSource> {
         bytes_per_sector: 512,
         records: records(),
         fail: fail.map(str::to_string),
+        record_count,
     })
 }
 
@@ -121,6 +136,8 @@ struct Harness {
     opened: RefCell<Vec<String>>,
     fail_open: Vec<&'static str>,
     fail_read: Vec<&'static str>,
+    huge: Vec<&'static str>,
+    attempts: MemAttempts,
     owner: Owner,
     volumes: Vec<NtfsVolume>,
     clock: MockClock,
@@ -133,6 +150,8 @@ impl Harness {
             opened: RefCell::new(Vec::new()),
             fail_open: Vec::new(),
             fail_read: Vec::new(),
+            huge: Vec::new(),
+            attempts: MemAttempts::default(),
             owner: Owner {
                 sid: Some(SID.into()),
                 profile: Some(r"C:\Users\me".into()),
@@ -148,8 +167,10 @@ impl Harness {
             if self.fail_open.contains(&guid) {
                 return Err(DrivecapError::Config("access denied".into()));
             }
+            let count = self.huge.contains(&guid).then_some(MAX_VOLUME_RECORDS + 1);
             Ok(mock(
                 self.fail_read.contains(&guid).then_some("read failed"),
+                count,
             ))
         };
         let space = |_: &NtfsVolume| Some((100 << 20, 90 << 20));
@@ -159,6 +180,7 @@ impl Harness {
             space: &space,
             clock: &self.clock,
             owner: &self.owner,
+            attempts: &self.attempts,
             min_interval_secs: MIN_SNAPSHOT_INTERVAL_SECS,
         };
         run(&self.store, &src_for, &env)
@@ -301,15 +323,77 @@ fn every_run_prunes_the_store() {
 }
 
 #[test]
-fn ntfs_only_keeps_ntfs_volumes() {
+fn only_fixed_non_usb_ntfs_volumes_are_snapshottable() {
+    let c = |id: &str, mount: &str, fs: Option<&str>, drive_type: u32, usb: bool| Candidate {
+        id: VolumeId(id.into()),
+        mount: mount.into(),
+        fs: fs.map(str::to_string),
+        drive_type,
+        usb,
+    };
     let got = ntfs_only(vec![
-        (VolumeId(C.into()), r"C:\".into(), Some("NTFS".into())),
-        (VolumeId("e".into()), r"E:\".into(), Some("exFAT".into())),
-        (VolumeId("f".into()), r"F:\".into(), Some("ReFS".into())),
-        (VolumeId("g".into()), r"G:\".into(), None),
-        (VolumeId(DEV.into()), r"C:\dev\".into(), Some("NTFS".into())),
+        c(C, r"C:\", Some("NTFS"), DRIVE_FIXED, false),
+        c("e", r"E:\", Some("exFAT"), DRIVE_FIXED, false),
+        c("f", r"F:\", Some("ReFS"), DRIVE_FIXED, false),
+        c("g", r"G:\", None, DRIVE_FIXED, false),
+        c("u", r"U:\", Some("NTFS"), DRIVE_REMOVABLE, false),
+        c("h", r"H:\", Some("NTFS"), DRIVE_FIXED, true),
+        c(DEV, r"C:\dev\", Some("NTFS"), DRIVE_FIXED, false),
     ]);
     assert_eq!(got, vols());
+}
+
+#[test]
+fn oversized_mft_fails_only_that_volume() {
+    let mut h = Harness::new();
+    h.huge = vec![C];
+    let out = h.run(&Queue::of(&[(&[C, DEV], Reason::Request)]));
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, VolumeId(C.into()));
+    assert!(
+        out.failed[0].1.contains("not supported"),
+        "{:?}",
+        out.failed
+    );
+    assert_eq!(h.snaps(DEV).len(), 1);
+}
+
+#[test]
+fn a_failed_volume_is_rate_limited_like_a_snapshotted_one() {
+    let mut h = Harness::new();
+    h.fail_open = vec![C];
+    h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    h.clock.advance(1000);
+    let out = h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    assert_eq!(out.rate_limited, vec![VolumeId(C.into())]);
+    assert_eq!(h.opened.borrow().len(), 1, "not re-read");
+    h.clock.advance(MIN_SNAPSHOT_INTERVAL_SECS as u64 * 1000);
+    h.run(&Queue::of(&[(&[C], Reason::Request)]));
+    assert_eq!(h.opened.borrow().len(), 2);
+}
+
+#[test]
+fn mount_inside_another_users_profile_is_labelled_by_guid() {
+    let mut h = Harness::new();
+    h.volumes = vec![NtfsVolume {
+        id: VolumeId(DEV.into()),
+        mount: r"C:\Users\bob\disk\".into(),
+    }];
+    let out = h.run(&Queue::of(&[(&[DEV], Reason::Request)]));
+    let s = h.store.load(&h.snaps(DEV)[0]).unwrap();
+    assert_eq!(s.mount, DEV);
+    assert!(s.tree.paths().iter().all(|p| !p.contains("bob")));
+    assert_eq!(out.taken[0].mount, DEV);
+    let me = Some(r"C:\Users\me");
+    assert_eq!(
+        safe_mount_label(r"C:\Users\me\disk\", DEV, me),
+        r"C:\Users\me\disk\"
+    );
+    assert_eq!(
+        safe_mount_label(r"C:\Windows.old\Users\me\d\", DEV, me),
+        DEV
+    );
+    assert_eq!(safe_mount_label(r"C:\dev\", DEV, me), r"C:\dev\");
 }
 
 #[test]

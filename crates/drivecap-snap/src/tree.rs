@@ -320,6 +320,10 @@ pub struct TreeBuilder {
     /// Files below this footprint keep their parent but not their name
     /// (see [`TreeBuilder::set_file_name_floor`]).
     name_floor: u64,
+    /// Bytes extension records may hold (see [`TreeBuilder::set_budget`]).
+    ext_cap: usize,
+    ext_bytes: usize,
+    exts_exceeded: bool,
     /// Child facts per parent, gathered as names arrive:
     /// (.git file, .git dir, project marker).
     facts: HashMap<u64, (bool, bool, bool)>,
@@ -339,6 +343,9 @@ impl TreeBuilder {
             exts: Vec::new(),
             dropped: 0,
             name_floor: 0,
+            ext_cap: usize::MAX,
+            ext_bytes: 0,
+            exts_exceeded: false,
             facts: HashMap::new(),
         }
     }
@@ -373,8 +380,28 @@ impl TreeBuilder {
 
     /// Reserve room for `records` MFT slots up front (the reader knows the
     /// MFT length), so growing never holds two copies of the store at once.
-    pub fn reserve(&mut self, records: usize) {
-        self.nodes.reserve(records);
+    /// Names are sized for what is kept: 32 bytes a slot with every name,
+    /// 8 with a file-name floor (folders and large files only). Fails,
+    /// rather than aborting the process, when the memory is not there.
+    pub fn try_reserve(&mut self, records: usize) -> Result<(), std::collections::TryReserveError> {
+        let per_record = if self.name_floor > 0 { 8 } else { 32 };
+        self.nodes
+            .try_reserve(records, records.saturating_mul(per_record))
+    }
+
+    /// Cap what an untrusted MFT can make the builder hold: `name_bytes` of
+    /// names and `ext_bytes` of extension records. Past either, more input
+    /// is dropped and [`TreeBuilder::over_budget`] reports it, so the
+    /// caller can fail that volume instead of running out of memory.
+    pub fn set_budget(&mut self, name_bytes: usize, ext_bytes: usize) {
+        self.nodes.set_name_cap(name_bytes);
+        self.ext_cap = ext_bytes;
+    }
+
+    /// Input was dropped for the [`TreeBuilder::set_budget`] limits: the
+    /// tree would be incomplete.
+    pub fn over_budget(&self) -> bool {
+        self.exts_exceeded || self.nodes.names_exceeded()
     }
 
     /// Add one parsed record (base or extension, in any order). A record
@@ -383,6 +410,12 @@ impl TreeBuilder {
         let fp = footprint(&rec);
         let link = rec.names.into_iter().next().map(|n| (n.parent_ref, n.name));
         if let (Some(base), Some(base_seq)) = (rec.base_ref, rec.base_seq) {
+            let bytes = size_of::<Ext>() + link.as_ref().map_or(0, |(_, n)| n.len());
+            self.ext_bytes = self.ext_bytes.saturating_add(bytes);
+            if self.ext_bytes > self.ext_cap {
+                self.exts_exceeded = true;
+                return;
+            }
             self.exts.push(Ext {
                 base,
                 base_seq,
@@ -1247,6 +1280,29 @@ mod tests {
             ],
             "bob's 1000-byte file is larger but hidden"
         );
+    }
+
+    #[test]
+    fn budget_overruns_are_reported_not_fatal() {
+        let mut b = TreeBuilder::new(r"C:\");
+        b.set_budget(8, usize::MAX);
+        b.add(root());
+        b.add(dir(30, ROOT_REF, "short"));
+        assert!(!b.over_budget());
+        b.add(dir(31, ROOT_REF, "far-too-long"));
+        assert!(b.over_budget(), "name arena cap");
+        let mut b = TreeBuilder::new(r"C:\");
+        b.set_budget(usize::MAX, 1);
+        let mut ext = file(40, ROOT_REF, "x", 10);
+        ext.base_ref = Some(41);
+        ext.base_seq = Some(1);
+        b.add(ext);
+        assert!(b.over_budget(), "extension cap");
+        let mut b = TreeBuilder::new(r"C:\");
+        b.set_file_name_floor(1 << 20);
+        b.try_reserve(1000).unwrap();
+        b.add(root());
+        assert!(!b.over_budget());
     }
 
     #[test]

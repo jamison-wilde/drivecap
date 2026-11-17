@@ -24,10 +24,6 @@ const PRESENT: u16 = 1 << NAME_BITS;
 const IS_DIR: u16 = 2 << NAME_BITS;
 const LINKED: u16 = 4 << NAME_BITS;
 
-/// Arena bytes reserved per record by [`NodeStore::reserve`] (a typical
-/// name is shorter; untouched reserve costs address space, not memory).
-const NAME_BYTES_PER_RECORD: usize = 32;
-
 /// One base record, trimmed to what aggregation needs.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Node {
@@ -68,24 +64,53 @@ impl Node {
 }
 
 /// Records by MFT index, names in one arena.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct NodeStore {
     nodes: Vec<Node>,
     names: String,
     count: usize,
+    /// Most arena bytes allowed; a name past it is not stored.
+    name_cap: usize,
+    /// A name was refused for [`NodeStore::name_cap`].
+    names_exceeded: bool,
+}
+
+impl Default for NodeStore {
+    fn default() -> Self {
+        NodeStore {
+            nodes: Vec::new(),
+            names: String::new(),
+            count: 0,
+            name_cap: u32::MAX as usize,
+            names_exceeded: false,
+        }
+    }
 }
 
 impl NodeStore {
-    /// Reserve room for records `0..records` and their names.
-    pub fn reserve(&mut self, records: usize) {
+    /// Reserve room for records `0..records` and `name_bytes` of names
+    /// (capped at the arena limit), failing instead of aborting when the
+    /// memory is not there.
+    pub fn try_reserve(
+        &mut self,
+        records: usize,
+        name_bytes: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
         let records = records.min(MAX_REF as usize + 1);
         self.nodes
-            .reserve_exact(records.saturating_sub(self.nodes.len()));
-        self.names.reserve(
-            records
-                .saturating_mul(NAME_BYTES_PER_RECORD)
-                .min(u32::MAX as usize),
-        );
+            .try_reserve_exact(records.saturating_sub(self.nodes.len()))?;
+        self.names.try_reserve(name_bytes.min(self.name_cap))
+    }
+
+    /// Store at most `bytes` of names (default: the 4 GiB the arena can
+    /// index); see [`NodeStore::names_exceeded`].
+    pub fn set_name_cap(&mut self, bytes: usize) {
+        self.name_cap = bytes.min(u32::MAX as usize);
+    }
+
+    /// Some name was not stored because the arena reached its cap.
+    pub fn names_exceeded(&self) -> bool {
+        self.names_exceeded
     }
 
     /// Store record `r` (replacing an earlier one at `r`). `false` when `r`
@@ -128,9 +153,9 @@ impl NodeStore {
     /// without one, so it resolves as unplaced.
     pub fn set_link(&mut self, r: u64, (parent, name): (u64, &str)) {
         let off = self.names.len();
-        let fits = parent <= MAX_REF
-            && name.len() <= NAME_MAX
-            && off.saturating_add(name.len()) <= u32::MAX as usize;
+        let in_cap = off.saturating_add(name.len()) <= self.name_cap;
+        self.names_exceeded |= !in_cap;
+        let fits = parent <= MAX_REF && name.len() <= NAME_MAX && in_cap;
         let Some(n) = self.get_mut(r) else { return };
         let flags = n.meta & !(NAME_MAX as u16) & !LINKED;
         if !fits {

@@ -8,7 +8,7 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGet
 use windows::core::HSTRING;
 
 use super::{
-    HelperEnv, HelperOutcome, MAX_OWNER_JSON_BYTES, MAX_REQUESTS_PER_RUN,
+    AttemptLog, Candidate, HelperEnv, HelperOutcome, MAX_OWNER_JSON_BYTES, MAX_REQUESTS_PER_RUN,
     MIN_SNAPSHOT_INTERVAL_SECS, NtfsVolume, Owner, RequestQueue, ntfs_only, parse_owner_json,
     resolve_owner, run,
 };
@@ -93,7 +93,16 @@ fn production(level: LogLevel) -> i32 {
         }
     };
     let store = HelperFsStore::new(snapshots);
-    let out = run_with(&store, queue.as_ref(), &owner, MIN_SNAPSHOT_INTERVAL_SECS);
+    let attempts = AttemptFile {
+        dir: paths::program_data_dir(),
+    };
+    let out = run_with(
+        &store,
+        queue.as_ref(),
+        &owner,
+        MIN_SNAPSHOT_INTERVAL_SECS,
+        &attempts,
+    );
     log_outcome(&out);
     0
 }
@@ -130,6 +139,7 @@ fn run_with(
     queue: &dyn RequestQueue,
     owner: &Owner,
     min_interval_secs: i64,
+    attempts: &dyn AttemptLog,
 ) -> HelperOutcome {
     let volumes = ntfs_volumes();
     let clock = SystemClock;
@@ -140,6 +150,7 @@ fn run_with(
         clock: &clock,
         owner,
         min_interval_secs,
+        attempts,
     };
     run(store, &open_mft, &env)
 }
@@ -226,7 +237,13 @@ fn ntfs_volumes() -> Vec<NtfsVolume> {
                 r.root.clone()
             };
             let fs = file_system_name(&r.id.0);
-            (r.id, mount, fs)
+            Candidate {
+                id: r.id,
+                mount,
+                fs,
+                drive_type: r.drive_type,
+                usb: r.bus == volumes::Bus::Usb,
+            }
         })
         .collect();
     ntfs_only(candidates)
@@ -315,6 +332,64 @@ impl RequestQueue for Win32RequestQueue {
     }
 }
 
+/// `attempts.json` in the verified store root: `{volume id: Unix
+/// seconds}`, read and written as an admin-only store file.
+struct AttemptFile {
+    dir: PathBuf,
+}
+
+/// Largest `attempts.json` read; entries are kept to [`MAX_ATTEMPT_ENTRIES`].
+const MAX_ATTEMPTS_BYTES: usize = 64 * 1024;
+const MAX_ATTEMPT_ENTRIES: usize = 64;
+const ATTEMPTS_FILE: &str = "attempts.json";
+
+impl AttemptFile {
+    fn load(&self) -> std::collections::BTreeMap<String, i64> {
+        match read_store_file(&self.dir.join(ATTEMPTS_FILE), MAX_ATTEMPTS_BYTES) {
+            Ok(Some(raw)) => serde_json::from_slice(&raw).unwrap_or_default(),
+            Ok(None) => Default::default(),
+            Err(e) => {
+                log::warn!("helper: {ATTEMPTS_FILE} unreadable ({e}); treating as empty");
+                Default::default()
+            }
+        }
+    }
+}
+
+impl AttemptLog for AttemptFile {
+    fn last(&self, volume_id: &str) -> Option<i64> {
+        self.load().get(volume_id).copied()
+    }
+
+    fn record(&self, volume_id: &str, at_unix: i64) {
+        let mut map = self.load();
+        map.insert(volume_id.to_string(), at_unix);
+        while map.len() > MAX_ATTEMPT_ENTRIES {
+            let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => map.remove(&k),
+                None => break,
+            };
+        }
+        let bytes = serde_json::to_vec(&map).unwrap_or_default();
+        if let Err(e) = helper_store::write_store_file(&self.dir, ATTEMPTS_FILE, &bytes) {
+            log::warn!("helper: cannot record the attempt in {ATTEMPTS_FILE}: {e}");
+        }
+    }
+}
+
+/// No attempt record (`--once`, which has no rate limit).
+#[cfg(feature = "dev-helper")]
+struct NoAttempts;
+
+#[cfg(feature = "dev-helper")]
+impl AttemptLog for NoAttempts {
+    fn last(&self, _: &str) -> Option<i64> {
+        None
+    }
+    fn record(&self, _: &str, _: i64) {}
+}
+
 struct NoRequests;
 
 impl RequestQueue for NoRequests {
@@ -372,7 +447,7 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
     };
     println!("owner: sid {:?}, profile {:?}", owner.sid, owner.profile);
     let queue = OnceQueue(request_json(std::slice::from_ref(&vol.id), Reason::Request));
-    let out = run_with(&store, &queue, &owner, 0);
+    let out = run_with(&store, &queue, &owner, 0, &NoAttempts);
     log_outcome(&out);
     print_once_report(&out, started.elapsed());
     i32::from(!out.failed.is_empty())
