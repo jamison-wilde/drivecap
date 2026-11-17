@@ -21,7 +21,8 @@ Everything the helper finds there is treated as hostile until it is checked on a
   - This makes opening store files by path safe: nobody but an admin can swap the checked directory. Handle-relative opens (`NtCreateFile` + `RootDirectory`) would remove the dependency, but would add an NT-native FFI surface the check makes unnecessary; revisit if the parent check ever has to loosen.
 - **Store files** (the log, `owner.json`, snapshots; everything except request files) open no-follow (`FILE_FLAG_OPEN_REPARSE_POINT`). On that handle they must be a plain file with link count 1, owned by SY or BA, with no write-like right for anyone else (`open_store_append`).
   - A squatter's pre-planted file keeps its own owner and explicit ACEs under a reset parent, so the per-file check is required.
-  - Truncate in place; never rename (a SYSTEM rename is a move primitive).
+  - `helper.log` is appended and truncated in place, `owner.json` only read: neither is ever renamed (a SYSTEM rename is a move primitive).
+  - Files the helper writes whole (snapshots, `attempts.json`) go to a fresh temp file that is then renamed by handle, only inside the verified admin-only tree (`Drivecap\`, `snapshots\`), where no other account can plant, swap or link a name; that is the same reason path opens there are safe.
 - **Installer (Task 11):**
   - Before use, delete any pre-existing `%ProgramData%\Drivecap\` tree without following links (no traversal into junctions; links are deleted as links), then recreate it with the SDDLs above. Alternatively, recursively reset the owner and DACL of every child.
   - Repair and reinstall do the same, which is how a squatted store is fixed.
