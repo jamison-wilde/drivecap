@@ -32,7 +32,7 @@ use crate::visibility::{Phase, ShowReason, Visibility};
 use crate::volumes::{RawVolume, VolumeInfo, VolumeKind};
 
 mod quiet;
-use quiet::Quiet;
+use quiet::{AllWindow, Quiet};
 
 /// Periodic volume rescan interval.
 pub const RESCAN_INTERVAL_MS: u64 = 300_000;
@@ -169,6 +169,9 @@ pub enum Effect {
     OpenConfig,
     ShowFontDialog,
     ShowPopup(Option<Popup>),
+    /// Abandon a press or manual drag in progress (the card is going
+    /// away under it): drop it and release the mouse capture.
+    CancelDrag,
     Quit,
 }
 
@@ -246,7 +249,7 @@ impl Controller {
     /// Applies one input and returns the effects it produces.
     pub fn handle(&mut self, input: Input, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
-        let was_quiet = self.is_quiet();
+        let was_silenced = self.silenced();
         match input {
             Input::Tick => self.tick(now, &mut fx),
             Input::VolumesScanned {
@@ -272,10 +275,12 @@ impl Controller {
             }
             Input::Cmd(cmd) => self.command(cmd, now, &mut fx),
         }
-        // Presenting ended (or the option was switched off): one catch-up.
-        if was_quiet
-            && !self.is_quiet()
-            && let Some(reason) = self.quiet.catch_up(&self.vols, now)
+        // Presenting and snooze-all both over (or the option switched
+        // off): one catch-up for what still applies.
+        let dire_breaks = self.cfg.dire_breaks_snooze;
+        if was_silenced
+            && !self.silenced()
+            && let Some(reason) = self.quiet.catch_up(&mut self.vols, dire_breaks, now)
         {
             self.show(reason, now);
         }
@@ -299,6 +304,10 @@ impl Controller {
         let mode = self.display_mode();
         let mut view = build_view(&rows, mode, self.cfg.level_gaps, now, &self.cfg.timings);
         view.pinned = self.cfg.pinned;
+        if self.quiet.all.is_some() {
+            view.snooze_all_active = true;
+            view.title = "Snoozed".to_owned();
+        }
         // Only while visible: a hidden card must not redraw every second.
         if self.vis.is_visible() {
             view.countdown = self
@@ -345,7 +354,7 @@ impl Controller {
             .iter()
             .filter(|v| !v.alert.is_snoozed(now))
             .min_by_key(|v| (v.alert.zone, v.alert.free.unwrap_or(u64::MAX)));
-        let all_snoozed = !at_risk.is_empty() && worst.is_none();
+        let all_snoozed = (!at_risk.is_empty() && worst.is_none()) || self.quiet.all.is_some();
         let (dot, tooltip) = match worst {
             Some(v) => {
                 let name = short_name(&v.info);
@@ -379,6 +388,7 @@ impl Controller {
     }
 
     fn tick(&mut self, now: u64, fx: &mut Vec<Effect>) {
+        self.quiet.expire_all(now);
         self.poll_due(now, fx);
         let events = self.vols.tick_alerts(&self.cfg.timings, now);
         for (id, ev) in events {
@@ -425,26 +435,34 @@ impl Controller {
     }
 
     /// Shows the card for volume `id`'s alert unless something silences
-    /// it: presenting (noted for the catch-up unless the volume is
-    /// snoozed), the volume's own snooze (a timed one holds the alert until
-    /// it ends; `direBreaksSnooze` lets dire entry wake it), or snooze-all
-    /// for an unreachable drop.
+    /// it, in this order: presenting (recorded for the catch-up unless the
+    /// volume is snoozed); the volume's own snooze (a timed one holds the
+    /// alert until it ends; `direBreaksSnooze` lets dire entry wake it);
+    /// the snooze-all window (recorded; dire with `direBreaksSnooze` gets
+    /// through, and a crossing ends an "until next threshold" window).
     fn on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
+        let snoozed = self.vols.is_snoozed(id, now);
+        let dire_breaks = ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze;
         if self.is_quiet() {
-            if !self.vols.is_snoozed(id, now) {
-                self.quiet.missed(id, ev);
+            if !snoozed {
+                self.record_missed(id, ev);
             }
             return;
         }
-        if self.vols.is_snoozed(id, now) {
-            if ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze {
-                self.vols.wake(id, now);
-            } else {
+        if snoozed {
+            if !dire_breaks {
                 return;
             }
+            self.vols.wake(id, now);
         }
-        if ev == AlertEvent::BecameUnreachable && self.vols.all_at_risk_snoozed(now) {
-            return;
+        let crossing = matches!(ev, AlertEvent::Crossing | AlertEvent::EnteredDire);
+        match self.quiet.all {
+            Some(AllWindow::NextThreshold) if crossing => self.quiet.all = None,
+            Some(_) if !dire_breaks => {
+                self.record_missed(id, ev);
+                return;
+            }
+            _ => {}
         }
         let reason = match ev {
             AlertEvent::Crossing | AlertEvent::EnteredDire => ShowReason::Crossing,
@@ -454,9 +472,20 @@ impl Controller {
         self.show(reason, now);
     }
 
+    fn record_missed(&mut self, id: &VolumeId, ev: AlertEvent) {
+        if let Some(v) = self.vols.get(id) {
+            self.quiet.record(id, &v.alert, ev);
+        }
+    }
+
     /// Quiet while presenting is in effect.
     fn is_quiet(&self) -> bool {
-        self.quiet.active(self.cfg.quiet_when_presenting)
+        self.quiet.presenting_quiet(self.cfg.quiet_when_presenting)
+    }
+
+    /// Presenting or a snooze-all window keeps the card silent.
+    fn silenced(&self) -> bool {
+        self.quiet.silenced(self.cfg.quiet_when_presenting)
     }
 
     /// The mode the card is drawn in: forced expanded for a tray /
@@ -476,6 +505,14 @@ impl Controller {
         }
         self.vis.show(reason, now, &self.cfg.timings);
         self.vols.reminders_shown(&self.cfg.timings, now);
+    }
+
+    /// Snooze-all: every at-risk volume snoozes with `choice`, the window
+    /// opens (muting every other alert too), and the card goes away.
+    fn snooze_all(&mut self, choice: SnoozeChoice, now: u64) {
+        self.vols.snooze_all(choice, now);
+        self.quiet.start_all(choice, now);
+        self.hide_after_snooze(now);
     }
 
     /// Snoozing everything dismisses the card at once: re-pin first (the
@@ -505,13 +542,13 @@ impl Controller {
                     self.vols.toggle_snooze(&id, self.cfg.snooze, now);
                 }
             }
-            Command::SnoozeAll => {
-                let was_all = self.view(now).snooze_all_active;
-                self.vols.toggle_snooze_all(self.cfg.snooze, now);
-                if !was_all && self.view(now).snooze_all_active {
-                    self.hide_after_snooze(now);
-                }
+            // Header Zz: wake everything if snoozed-all is showing, else
+            // snooze every at-risk volume and open the snooze-all window.
+            Command::SnoozeAll if self.view(now).snooze_all_active => {
+                self.vols.wake_all(now);
+                self.quiet.all = None;
             }
+            Command::SnoozeAll => self.snooze_all(self.cfg.snooze, now),
             Command::TogglePin => {
                 self.cfg.pinned = !self.cfg.pinned;
                 fx.extend([Effect::SaveConfig, Effect::Redraw]);
@@ -520,10 +557,7 @@ impl Controller {
                 self.vols.check_all_now(now);
                 self.poll_due(now, fx);
             }
-            Command::SnoozeWith(SnoozeTarget::All, choice) => {
-                self.vols.snooze_all(choice, now);
-                self.hide_after_snooze(now);
-            }
+            Command::SnoozeWith(SnoozeTarget::All, choice) => self.snooze_all(choice, now),
             Command::SnoozeWith(SnoozeTarget::Volume(id), choice) => {
                 self.vols.snooze(&id, choice, now);
             }
@@ -635,7 +669,15 @@ impl Controller {
         self.vis.set_user_pinned(self.cfg.pinned && !quiet, now, t);
         let pinned = self.vols.any_awake_dire(now);
         self.vis.set_pinned(pinned && !quiet, now, t);
-        if quiet && !self.quiet.shown_on_request {
+        let showing = self.vis.is_visible() && self.vis.phase() != Phase::FadingOut;
+        if quiet && !self.quiet.shown_on_request && showing {
+            // Nothing may outlive the card: a press / drag or a popup.
+            if self.vis.pressed() {
+                fx.push(Effect::CancelDrag);
+            }
+            if self.popup.is_some() {
+                self.close_popup(now, fx);
+            }
             self.vis.hide(now);
         }
         // A pinned card never hides, so a tray showing's forced expansion

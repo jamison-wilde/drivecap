@@ -62,6 +62,12 @@ pub fn apply_effects(hwnd: HWND, st: &mut AppState, effects: Vec<Effect>) {
             }
             Effect::ShowFontDialog => log::info!("font dialog already open"),
             Effect::ShowPopup(p) => popups::show(st, p),
+            Effect::CancelDrag => {
+                if st.press.take().is_some() {
+                    st.drag = None;
+                    st.deferred.push(WinOp::Release);
+                }
+            }
             Effect::Quit if st.modal.request_quit() => quit(st),
             Effect::Quit => log::info!("quit deferred until the font dialog closes"),
         }

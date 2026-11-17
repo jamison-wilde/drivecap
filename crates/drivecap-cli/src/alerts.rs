@@ -73,10 +73,11 @@ pub enum Snooze {
     NextLevel,
 }
 
-/// The worst alert held back by a timed snooze, replayed at its expiry
-/// while it still applies.
+/// A crossing or dire entry that was not shown at the time (held by a
+/// timed snooze, or missed while the card was quiet), replayed later only
+/// while it [still applies](VolumeAlert::still_applies).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Held {
+pub enum Held {
     /// Crossed down to this level.
     Level(u64),
     EnteredDire,
@@ -335,21 +336,27 @@ impl VolumeAlert {
 
     /// Keeps the worst of the held alerts: dire, else the lowest level.
     fn hold(&mut self, ev: AlertEvent) {
-        self.held = match (ev, self.held, self.last_warned) {
-            (AlertEvent::EnteredDire, ..) | (_, Some(Held::EnteredDire), _) => {
-                Some(Held::EnteredDire)
-            }
-            (AlertEvent::Crossing, Some(Held::Level(old)), Some(l)) => {
-                Some(Held::Level(old.min(l)))
-            }
-            (AlertEvent::Crossing, None, Some(l)) => Some(Held::Level(l)),
-            _ => self.held,
+        self.held = match (self.mark(ev), self.held) {
+            (Some(Held::EnteredDire), _) | (_, Some(Held::EnteredDire)) => Some(Held::EnteredDire),
+            (Some(Held::Level(l)), Some(Held::Level(old))) => Some(Held::Level(old.min(l))),
+            (new, old) => new.or(old),
         };
+    }
+
+    /// What `ev` (just returned by [`Self::observe`]) asserts about this
+    /// volume, for replaying it later: the level it crossed, or dire.
+    /// `None` for reminders and unreachable drops.
+    pub fn mark(&self, ev: AlertEvent) -> Option<Held> {
+        match ev {
+            AlertEvent::EnteredDire => Some(Held::EnteredDire),
+            AlertEvent::Crossing => self.last_warned.map(Held::Level),
+            _ => None,
+        }
     }
 
     /// Whether a held alert still describes the volume: still dire, or
     /// still at or below the held level.
-    fn still_applies(&self, h: Held) -> bool {
+    pub fn still_applies(&self, h: Held) -> bool {
         match h {
             Held::EnteredDire => self.zone == Zone::Dire,
             Held::Level(l) => self.is_at_risk() && self.free.is_some_and(|f| f <= l),

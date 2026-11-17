@@ -114,7 +114,7 @@ kept.
 | Tray icon, right-click | Snooze ▸, Volumes ▸ (pick which drives to watch, including drives mounted in a folder such as `C:\dev`), Font…, Edit config.json, Quit drivecap |
 | Card header countdown (`42s`) | Time until the next free-space check. Click it to check every drive now. |
 | Card header pin | Keep the card on screen until you unpin it. It still rests see-through and click-through. |
-| Card header **Zz** | Snooze every drive that needs attention and hide the card (the title reads "Snoozed"; unreachable shares stay quiet too). Click again to wake them. |
+| Card header **Zz** | Snooze every drive that needs attention and hide the card (the title reads "Snoozed"; nothing else shows until the snooze ends, then anything that still applies shows once). Click again to wake them. |
 | Card header ◐ | Idle opacity (how see-through the card is when you're not pointing at it) |
 | Card header ⚙ | Snooze length, font, edit config, quit |
 | Card header chevron | Switch between all drives and warned drives only |

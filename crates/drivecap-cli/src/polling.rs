@@ -144,6 +144,26 @@ impl Volumes {
         }
     }
 
+    /// Wakes every snoozed volume.
+    pub fn wake_all(&mut self, now: u64) {
+        for v in self.map.values_mut().filter(|v| v.alert.is_snoozed(now)) {
+            v.alert.wake(now);
+        }
+    }
+
+    /// Wakes every snoozed dire volume (`direBreaksSnooze` once the card
+    /// may speak again); true if any was woken.
+    pub fn wake_snoozed_dire(&mut self, now: u64) -> bool {
+        let mut any = false;
+        for v in self.map.values_mut() {
+            if v.alert.zone == Zone::Dire && v.alert.is_snoozed(now) {
+                v.alert.wake(now);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Whether the volume `id` is snoozed at `now`.
     pub fn is_snoozed(&self, id: &VolumeId, now: u64) -> bool {
         self.map.get(id).is_some_and(|v| v.alert.is_snoozed(now))

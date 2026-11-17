@@ -29,7 +29,7 @@ All notable changes to Drivecap are documented here. Format based on [Keep a Cha
 
 ### Changed
 
-- A timed snooze (10 min / 1 h) now holds through new crossings and dire entry; a held alert that still applies shows once when the snooze ends. "Until next threshold" still ends at the next crossing. Snooze-all also silences unreachable shares.
+- A timed snooze (10 min / 1 h) now holds through new crossings and dire entry; a held alert that still applies shows once when the snooze ends. "Until next threshold" still ends at the next crossing. Snooze-all is a quiet window for its duration: every alert, including a crossing on a drive that was healthy when Zz was pressed and unreachable shares, is held and shown once at the end if it still applies.
 - The all-snoozed header title is now just "Snoozed" (rows keep their own snooze text).
 
 - The "next level" snooze choice is now called "Next threshold" everywhere it is shown (settings popup, Snooze menus, row and title text). The `config.json` value stays `"nextLevel"`.

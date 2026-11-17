@@ -231,6 +231,12 @@ impl Visibility {
         self.user_pinned
     }
 
+    /// A mouse button is down on the card (a click or manual drag in
+    /// progress).
+    pub fn pressed(&self) -> bool {
+        self.dragging
+    }
+
     /// Shared tail of the two pin setters.
     fn apply_pin(&mut self, pinned: bool, now: u64, t: &Timings) {
         if pinned {

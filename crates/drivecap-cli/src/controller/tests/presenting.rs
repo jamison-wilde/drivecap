@@ -130,9 +130,9 @@ fn dire_does_not_break_when_presenting() {
     tick_through(&mut c, T0, LATER);
     presenting(&mut c, true, LATER);
     sample(&mut c, 1.0, LATER);
-    assert!(!c.visibility().is_visible());
-    presenting(&mut c, false, LATER + 1_000);
-    assert!(!c.visibility().is_visible(), "the snooze still holds");
+    tick_through(&mut c, LATER, LATER + 1_000);
+    assert!(!c.visibility().is_visible(), "no break while presenting");
+    assert!(c.view(LATER + 1_000).rows[0].snooze_active);
 }
 
 #[test]
@@ -144,4 +144,116 @@ fn tooltip_notes_quiet_while_presenting() {
         c.tray_state(T0).tooltip,
         "Drivecap — all drives healthy · quiet while presenting"
     );
+}
+
+#[test]
+fn catch_up_skips_a_crossing_that_recovered_above_its_level() {
+    let mut c = ctl();
+    sample(&mut c, 12.0, T0); // crosses 15
+    tick_through(&mut c, T0, LATER);
+    presenting(&mut c, true, LATER);
+    sample(&mut c, 9.0, LATER); // crosses 10, missed
+    sample(&mut c, 14.0, LATER + 1_000); // back above 10, still at risk
+    presenting(&mut c, false, LATER + 2_000);
+    assert!(!c.visibility().is_visible());
+}
+
+#[test]
+fn catch_up_skips_a_volume_snoozed_during_the_presentation() {
+    let mut c = ctl();
+    presenting(&mut c, true, T0);
+    sample(&mut c, 14.0, T0);
+    let target = SnoozeTarget::Volume(c_id());
+    cmd(
+        &mut c,
+        Command::SnoozeWith(target, SnoozeChoice::OneHour),
+        T0 + 10,
+    );
+    presenting(&mut c, false, LATER);
+    assert!(!c.visibility().is_visible());
+}
+
+#[test]
+fn snooze_expiring_while_presenting_catches_up_once_after() {
+    let mut c = ctl();
+    sample(&mut c, 14.0, T0);
+    let target = SnoozeTarget::Volume(c_id());
+    cmd(
+        &mut c,
+        Command::SnoozeWith(target, SnoozeChoice::TenMin),
+        T0,
+    );
+    tick_through(&mut c, T0, LATER);
+    presenting(&mut c, true, LATER);
+    sample(&mut c, 9.0, LATER); // held by the snooze
+    let expiry = T0 + 600_000;
+    c.handle(Input::Tick, expiry); // replay lands while presenting
+    assert!(!c.visibility().is_visible());
+    presenting(&mut c, false, expiry + 1_000);
+    assert!(c.visibility().is_visible());
+    tick_through(&mut c, expiry + 1_000, expiry + 20_000);
+    assert!(!c.visibility().is_visible(), "once");
+}
+
+#[test]
+fn dire_breaks_the_snooze_when_presenting_ends_with_option_on() {
+    let cfg = Config {
+        dire_breaks_snooze: true,
+        ..Config::default()
+    };
+    let mut c = ctl_with(cfg, true);
+    sample(&mut c, 14.0, T0);
+    let target = SnoozeTarget::Volume(c_id());
+    cmd(
+        &mut c,
+        Command::SnoozeWith(target, SnoozeChoice::OneHour),
+        T0,
+    );
+    tick_through(&mut c, T0, LATER);
+    presenting(&mut c, true, LATER);
+    sample(&mut c, 1.0, LATER);
+    presenting(&mut c, false, LATER + 1_000);
+    assert!(c.visibility().is_visible());
+    assert!(!c.visibility().click_through(), "dire pin");
+}
+
+#[test]
+fn tray_showing_while_quiet_does_not_let_dire_break_the_snooze() {
+    let cfg = Config {
+        dire_breaks_snooze: true,
+        ..Config::default()
+    };
+    let mut c = ctl_with(cfg, true);
+    sample(&mut c, 14.0, T0);
+    let target = SnoozeTarget::Volume(c_id());
+    cmd(
+        &mut c,
+        Command::SnoozeWith(target, SnoozeChoice::OneHour),
+        T0,
+    );
+    tick_through(&mut c, T0, LATER);
+    presenting(&mut c, true, LATER);
+    c.handle(Input::TrayClick, LATER);
+    sample(&mut c, 1.0, LATER + 10);
+    assert!(c.view(LATER + 10).rows[0].snooze_active, "still snoozed");
+}
+
+#[test]
+fn quiet_closes_an_open_popup() {
+    let mut c = ctl();
+    sample(&mut c, 14.0, T0);
+    cmd(&mut c, Command::OpenSettingsPopup, T0 + 10);
+    let fx = presenting(&mut c, true, T0 + 20);
+    assert!(fx.contains(&Effect::ShowPopup(None)));
+    assert_eq!(c.popup(), None);
+}
+
+#[test]
+fn quiet_ends_a_drag() {
+    let mut c = ctl();
+    sample(&mut c, 14.0, T0);
+    c.handle(Input::ButtonDown, T0 + 10);
+    let fx = presenting(&mut c, true, T0 + 20);
+    assert!(fx.contains(&Effect::CancelDrag));
+    assert_eq!(c.visibility().phase(), Phase::FadingOut);
 }
