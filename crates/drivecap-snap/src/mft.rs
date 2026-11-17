@@ -32,8 +32,14 @@ const ATTR_DATA: u32 = 0x80;
 const RECORD_IN_USE: u16 = 0x0001;
 const RECORD_IS_DIR: u16 = 0x0002;
 
-const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
+/// NTFS's compression-format mask (`ATTRIBUTE_FLAG_COMPRESSION_MASK`).
+const ATTR_FLAG_COMPRESSION_MASK: u16 = 0x00FF;
 const ATTR_FLAG_SPARSE: u16 = 0x8000;
+/// Size of a non-resident attribute header without `total_allocated`.
+const NONRES_HEADER_LEN: usize = 64;
+/// End of the fixed record header fields; the update-sequence array starts
+/// at or after it (0x2A on NTFS 3.0, 0x30 on 3.1).
+const USA_MIN_OFFSET: usize = 0x28;
 /// A non-resident header that carries `total_allocated` is 72 bytes long.
 const NONRES_HEADER_WITH_TOTAL: usize = 72;
 
@@ -69,6 +75,12 @@ pub enum MftError {
     BadAttribute {
         /// Byte offset of the attribute within the record.
         offset: usize,
+    },
+    /// A `$FILE_NAME` carries a namespace value outside 0..=3.
+    #[error("unknown file name namespace {raw}")]
+    UnknownNamespace {
+        /// The raw namespace byte.
+        raw: u8,
     },
     /// A data-run list is malformed.
     #[error("invalid runlist")]
@@ -193,13 +205,25 @@ pub struct FileRecord {
     pub is_dir: bool,
     /// For an extension record, the 48-bit index of its base record.
     pub base_ref: Option<u64>,
+    /// For an extension record, the sequence number its base reference
+    /// carries (`Some` exactly when `base_ref` is). An extension whose
+    /// `base_seq` differs from the base record's `seq` is stale (left over
+    /// from a reused slot) and must not be merged.
+    pub base_seq: Option<u16>,
     /// `$FILE_NAME`s, Win32 names first, then POSIX, then DOS. A DOS alias is
     /// dropped when a Win32 name in the same parent exists; each remaining
     /// name in a distinct parent is a hard link.
     pub names: Vec<FileName>,
     /// Unnamed `$DATA` sizes, when this record holds the stream's first
-    /// (VCN 0) fragment. Named streams are ignored.
+    /// (VCN 0) fragment. Named streams are counted in `other_allocated`.
     pub data: Option<DataSize>,
+    /// Allocated bytes of every other non-resident attribute in this record
+    /// (VCN-0 fragments only, `total_allocated` when sparse or compressed),
+    /// summed saturating: named `$DATA` streams such as `WofCompressedData`,
+    /// `$INDEX_ALLOCATION`, `$BITMAP`, `$EA`, `$LOGGED_UTILITY_STREAM`, a
+    /// non-resident `$ATTRIBUTE_LIST`. A record's on-disk footprint is
+    /// `data.allocated + other_allocated`.
+    pub other_allocated: u64,
     /// The record carries an `$ATTRIBUTE_LIST` (its attributes are spread
     /// over extension records).
     pub has_attribute_list: bool,
@@ -263,6 +287,13 @@ pub fn apply_fixups(record: &mut [u8], bytes_per_sector: u32) -> Result<(), MftE
     if stride < 2 || stride > bytes_per_sector as usize {
         return Err(MftError::BadUpdateSequence);
     }
+    // The array must sit in the header: after the fixed fields, before the
+    // first attribute, inside the first sector.
+    let usa_end = usa_off + usa_count * 2;
+    let first_attr = usize::from(u16_at(record, 20)?);
+    if usa_off % 2 != 0 || usa_off < USA_MIN_OFFSET || usa_end > first_attr || usa_end > stride {
+        return Err(MftError::BadUpdateSequence);
+    }
     let usa: Vec<u8> = slice_at(record, usa_off, usa_count * 2)
         .map_err(|_| MftError::BadUpdateSequence)?
         .to_vec();
@@ -288,6 +319,7 @@ pub fn apply_fixups(record: &mut [u8], bytes_per_sector: u32) -> Result<(), MftE
 struct Header {
     flags: u16,
     seq: u16,
+    /// Full 64-bit base reference (index + sequence number).
     base_ref: u64,
 }
 
@@ -310,7 +342,7 @@ fn walk_record<'a>(
     let header = Header {
         seq: u16_at(rec, 16)?,
         flags: u16_at(rec, 22)?,
-        base_ref: u64_at(rec, 32)? & REF_MASK,
+        base_ref: u64_at(rec, 32)?,
     };
     if header.flags & RECORD_IN_USE == 0 {
         return Ok(Some(header));
@@ -365,7 +397,9 @@ fn filetime_to_unix(ft: u64) -> Option<i64> {
 fn parse_file_name(value: &[u8]) -> Result<FileName, MftError> {
     let parent_ref = u64_at(value, 0)? & REF_MASK;
     let name_len = usize::from(u8_at(value, 64)?);
-    let namespace = Namespace::from_raw(u8_at(value, 65)?).ok_or(MftError::Truncated)?;
+    let namespace = Namespace::from_raw(u8_at(value, 65)?).ok_or(MftError::UnknownNamespace {
+        raw: u8_at(value, 65)?,
+    })?;
     let raw = slice_at(value, 66, name_len * 2)?;
     let units: Vec<u16> = raw
         .chunks_exact(2)
@@ -378,28 +412,26 @@ fn parse_file_name(value: &[u8]) -> Result<FileName, MftError> {
     })
 }
 
-/// Sizes from an unnamed `$DATA` attribute; `None` for a non-resident
-/// fragment that does not start at VCN 0 (its size fields are not
-/// meaningful).
-fn parse_data(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
-    if !is_nonresident(attr)? {
-        let real = u32_at(attr, 16)?;
-        resident_value(attr)?;
-        return Ok(Some(DataSize {
-            allocated: 0,
-            real: u64::from(real),
-            resident: true,
-            sparse: false,
-            compressed: false,
-        }));
+/// A non-resident attribute's runlist offset, validated to lie after the
+/// header and inside the attribute.
+fn runlist_offset(attr: &[u8]) -> Result<usize, MftError> {
+    let run_off = usize::from(u16_at(attr, 32)?);
+    if run_off < NONRES_HEADER_LEN || run_off >= attr.len() {
+        return Err(MftError::Truncated);
     }
+    Ok(run_off)
+}
+
+/// Sizes from a non-resident attribute's header; `None` for a fragment
+/// that does not start at VCN 0 (its size fields are not meaningful).
+fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     if u64_at(attr, 16)? != 0 {
         return Ok(None);
     }
     let flags = u16_at(attr, 12)?;
     let sparse = flags & ATTR_FLAG_SPARSE != 0;
-    let compressed = flags & ATTR_FLAG_COMPRESSED != 0;
-    let run_off = usize::from(u16_at(attr, 32)?);
+    let compressed = flags & ATTR_FLAG_COMPRESSION_MASK != 0;
+    let run_off = runlist_offset(attr)?;
     let mut allocated = u64_at(attr, 40)?;
     let real = u64_at(attr, 48)?;
     if (sparse || compressed) && run_off >= NONRES_HEADER_WITH_TOTAL {
@@ -411,6 +443,23 @@ fn parse_data(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
         resident: false,
         sparse,
         compressed,
+    }))
+}
+
+/// Sizes from an unnamed `$DATA` attribute (see [`nonresident_sizes`] for
+/// the non-resident case).
+fn parse_data(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
+    if is_nonresident(attr)? {
+        return nonresident_sizes(attr);
+    }
+    let real = u32_at(attr, 16)?;
+    resident_value(attr)?;
+    Ok(Some(DataSize {
+        allocated: 0,
+        real: u64::from(real),
+        resident: true,
+        sparse: false,
+        compressed: false,
     }))
 }
 
@@ -443,8 +492,17 @@ pub fn parse_record(
     let mut has_attribute_list = false;
     let mut flags = AttrFlags::default();
     let mut modified_unix = None;
+    let mut other_allocated: u64 = 0;
     let header = walk_record(buf, geo, |_, attr| {
-        match u32_at(attr, 0)? {
+        let ty = u32_at(attr, 0)?;
+        let unnamed_data = ty == ATTR_DATA && !is_named(attr)?;
+        if !unnamed_data
+            && is_nonresident(attr)?
+            && let Some(sizes) = nonresident_sizes(attr)?
+        {
+            other_allocated = other_allocated.saturating_add(sizes.allocated);
+        }
+        match ty {
             ATTR_STANDARD_INFORMATION if !is_nonresident(attr)? => {
                 let v = resident_value(attr)?;
                 modified_unix = filetime_to_unix(u64_at(v, 8)?);
@@ -454,7 +512,7 @@ pub fn parse_record(
             ATTR_FILE_NAME if !is_nonresident(attr)? => {
                 names.push(parse_file_name(resident_value(attr)?)?);
             }
-            ATTR_DATA if !is_named(attr)? && data.is_none() => data = parse_data(attr)?,
+            ATTR_DATA if unnamed_data && data.is_none() => data = parse_data(attr)?,
             _ => {}
         }
         Ok(())
@@ -470,9 +528,11 @@ pub fn parse_record(
         seq: header.seq,
         in_use: true,
         is_dir: header.flags & RECORD_IS_DIR != 0,
-        base_ref: (header.base_ref != 0).then_some(header.base_ref),
+        base_ref: (header.base_ref != 0).then_some(header.base_ref & REF_MASK),
+        base_seq: (header.base_ref != 0).then_some((header.base_ref >> 48) as u16),
         names: tidy_names(names),
         data,
+        other_allocated,
         has_attribute_list,
         flags,
         modified_unix,
@@ -534,8 +594,9 @@ pub fn parse_runlist(attr_value: &[u8]) -> Result<Vec<(i64, u64)>, MftError> {
 }
 
 /// The decoded runlist of a fixed-up record's unnamed non-resident `$DATA`
-/// fragment (record 0 → `$MFT`'s own extents). `Ok(None)` when the record
-/// has none (free, not `FILE`, or resident data).
+/// fragment starting at VCN 0 (record 0 → `$MFT`'s own extents). `Ok(None)`
+/// when the record has none (free, not `FILE`, resident data, or only a
+/// later fragment).
 ///
 /// Only this record's fragment is returned; when record 0 carries an
 /// `$ATTRIBUTE_LIST`, later fragments live in extension records and the
@@ -550,8 +611,9 @@ pub fn unnamed_data_runlist(
             && u32_at(attr, 0)? == ATTR_DATA
             && !is_named(attr)?
             && is_nonresident(attr)?
+            && u64_at(attr, 16)? == 0
         {
-            let run_off = usize::from(u16_at(attr, 32)?);
+            let run_off = runlist_offset(attr)?;
             let runs = attr.get(run_off..).ok_or(MftError::Truncated)?;
             found = Some(parse_runlist(runs)?);
         }
@@ -616,6 +678,33 @@ mod tests {
             Err(MftError::FixupMismatch { .. })
         ));
         assert_eq!(disk, before, "a torn record is left untouched");
+    }
+
+    #[test]
+    fn update_sequence_array_outside_header_is_error() {
+        for (usa_off, why) in [
+            (49u16, "odd"),
+            (0x20, "inside fixed header"),
+            (54, "overlaps attributes"),
+        ] {
+            let mut disk = full_record().build_on_disk();
+            disk[4..6].copy_from_slice(&usa_off.to_le_bytes());
+            assert_eq!(
+                apply_fixups(&mut disk, 512),
+                Err(MftError::BadUpdateSequence),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_namespace_is_its_own_error() {
+        let mut v = vec![0u8; 66];
+        v[65] = 9;
+        assert_eq!(
+            parse_file_name(&v),
+            Err(MftError::UnknownNamespace { raw: 9 })
+        );
     }
 
     #[test]
@@ -722,7 +811,102 @@ mod tests {
                     ..NonResident::default()
                 }),
         );
+        assert_eq!(r.data, None, "data is the unnamed stream only");
+        assert_eq!(
+            r.other_allocated,
+            1 << 40,
+            "named streams count in other_allocated"
+        );
+    }
+
+    #[test]
+    fn wof_compressed_file_counts_its_named_stream() {
+        let r = parse(
+            &RecordBuilder::file()
+                .nonresident_data(NonResident {
+                    allocated: 1 << 20,
+                    real: 1 << 20,
+                    flags: 0x8000,
+                    total_allocated: Some(0),
+                    ..NonResident::default()
+                })
+                .nonresident_data(NonResident {
+                    name: "WofCompressedData",
+                    allocated: 40_960,
+                    real: 38_000,
+                    ..NonResident::default()
+                }),
+        );
+        assert_eq!(r.data.expect("data").allocated, 0, "sparse stub");
+        assert_eq!(r.other_allocated, 40_960);
+    }
+
+    #[test]
+    fn directory_index_allocation_counted() {
+        let r = parse(
+            &RecordBuilder::dir()
+                .nonresident_data(NonResident {
+                    ty: 0xA0,
+                    name: "$I30",
+                    allocated: 3 * 4096,
+                    ..NonResident::default()
+                })
+                .nonresident_data(NonResident {
+                    ty: 0xB0,
+                    name: "$I30",
+                    allocated: 4096,
+                    ..NonResident::default()
+                }),
+        );
         assert_eq!(r.data, None);
+        assert_eq!(r.other_allocated, 4 * 4096);
+    }
+
+    #[test]
+    fn sparse_named_stream_counts_total_allocated_not_real() {
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            name: "$Bad",
+            allocated: 1 << 40,
+            real: 1 << 40,
+            flags: 0x8000,
+            total_allocated: Some(8192),
+            ..NonResident::default()
+        }));
+        assert_eq!(r.other_allocated, 8192);
+    }
+
+    #[test]
+    fn other_allocated_skips_continuation_fragments() {
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            name: "s",
+            start_vcn: 100,
+            ..NonResident::default()
+        }));
+        assert_eq!(r.other_allocated, 0);
+    }
+
+    #[test]
+    fn any_compression_format_bit_counts_as_compressed() {
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            allocated: 65536,
+            flags: 0x0002,
+            total_allocated: Some(4096),
+            ..NonResident::default()
+        }));
+        let d = r.data.expect("data");
+        assert!(d.compressed);
+        assert_eq!(d.allocated, 4096);
+    }
+
+    #[test]
+    fn nonresident_runlist_offset_inside_header_is_error() {
+        let mut r = RecordBuilder::file()
+            .nonresident_data(NonResident::default())
+            .build();
+        // The only attribute starts at 56; runlist offset at +32.
+        r[56 + 32..56 + 34].copy_from_slice(&16u16.to_le_bytes());
+        assert!(parse_record(&r, 3, &GEO).is_err());
+        assert!(unnamed_data_runlist(&r, &GEO).is_err());
     }
 
     #[test]
@@ -753,8 +937,14 @@ mod tests {
     fn extension_record_reports_base_ref() {
         let ext = parse(&RecordBuilder::file().extension_of(42, 3));
         assert_eq!(ext.base_ref, Some(42));
+        assert_eq!(
+            ext.base_seq,
+            Some(3),
+            "base sequence kept to spot stale extensions"
+        );
         let base = parse(&RecordBuilder::file());
         assert_eq!(base.base_ref, None);
+        assert_eq!(base.base_seq, None);
     }
 
     #[test]
@@ -803,6 +993,17 @@ mod tests {
             unnamed_data_runlist(&r, &GEO).expect("ok"),
             Some(vec![(0x5634, 0x18)])
         );
+        let later = RecordBuilder::file()
+            .nonresident_data(NonResident {
+                start_vcn: 9,
+                ..NonResident::default()
+            })
+            .build();
+        assert_eq!(
+            unnamed_data_runlist(&later, &GEO).expect("ok"),
+            None,
+            "only the VCN-0 fragment"
+        );
         let resident = RecordBuilder::file().resident_data("", 8).build();
         assert_eq!(unnamed_data_runlist(&resident, &GEO).expect("ok"), None);
     }
@@ -844,7 +1045,7 @@ mod tests {
         for _ in 0..20_000 {
             let (mut m, mut d) = (mem.clone(), disk.clone());
             for _ in 0..=(rng.next() % 4) {
-                let at = (rng.next() % 300) as usize; // header + attributes
+                let at = (rng.next() % mem.len() as u64) as usize;
                 let v = rng.next() as u8;
                 m[at] = v;
                 d[at] = v;

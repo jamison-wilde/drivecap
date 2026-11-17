@@ -12,8 +12,9 @@ const USA_COUNT: usize = RECORD_SIZE / STRIDE + 1;
 const FIRST_ATTR: usize = 56;
 pub(crate) const USN: u16 = 0x0A0B;
 
-/// Options for a non-resident `$DATA` attribute.
+/// Options for a non-resident attribute (`$DATA` unless `ty` says otherwise).
 pub(crate) struct NonResident<'a> {
+    pub ty: u32,
     pub name: &'a str,
     pub start_vcn: u64,
     pub allocated: u64,
@@ -26,6 +27,7 @@ pub(crate) struct NonResident<'a> {
 impl Default for NonResident<'_> {
     fn default() -> Self {
         NonResident {
+            ty: 0x80,
             name: "",
             start_vcn: 0,
             allocated: 8192,
@@ -141,7 +143,7 @@ impl RecordBuilder {
         let run_off = align8(header + name.len());
         let len = align8(run_off + o.runlist.len() + 1);
         let mut a = vec![0u8; len];
-        put(&mut a, 0, &0x80u32.to_le_bytes());
+        put(&mut a, 0, &o.ty.to_le_bytes());
         put(&mut a, 4, &(len as u32).to_le_bytes());
         a[8] = 1;
         a[9] = (name.len() / 2) as u8;
