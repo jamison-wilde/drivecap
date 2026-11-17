@@ -17,7 +17,9 @@
 //! - [`snapshot`] — the snapshot JSON format.
 //! - [`store`] — snapshot storage ([`store::SnapStore`]) and retention.
 //! - [`compare`] — baseline choice, per-folder changes, sparkline series.
+//! - [`classify`] — cleanup categories and safety tags.
 
+pub mod classify;
 pub mod compare;
 pub mod mft;
 pub mod privacy;
