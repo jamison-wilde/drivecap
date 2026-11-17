@@ -16,8 +16,8 @@ use crate::clock::SystemClock;
 use crate::error::DrivecapResult;
 use crate::helper_store::{
     self, HELPER_EXIT_INSTANCE_REFUSED, HELPER_EXIT_STORE_REFUSED, HelperFsStore,
-    ensure_store_subdir, is_sid_string, read_store_file, requests_dir_sddl, snapshots_dir_sddl,
-    take_request, verify_requests_dir, verify_store_dir,
+    ensure_store_subdir, is_sid_string, read_store_file, requests_dir_sddl, reset_dir_dacl,
+    snapshots_dir_sddl, take_request, verify_requests_dir, verify_store_dir,
 };
 use crate::log::{self as drivecap_log, LogLevel};
 use crate::mft_source::{MftSource, Win32MftSource, volume_device_path};
@@ -75,7 +75,7 @@ fn production(level: LogLevel) -> i32 {
     };
     let sid = owner.sid.as_deref();
     let snapshots = paths::snapshot_root();
-    if let Err(e) = ensure_store_subdir(&snapshots, &snapshots_dir_sddl(sid), &verify_store_dir) {
+    if let Err(e) = ensure_snapshots_dir(&snapshots, sid) {
         return refuse(&e);
     }
     let queue: Box<dyn RequestQueue> = match sid {
@@ -125,6 +125,18 @@ fn guard(acquired: Exclusive) -> Result<std::os::windows::io::OwnedHandle, i32> 
             Err(HELPER_EXIT_INSTANCE_REFUSED)
         }
     }
+}
+
+/// Create `snapshots\` if absent, reset its DACL (and its children's
+/// inherited ACEs) to the expected one for the current owner, then verify
+/// it: a previous owner's read ACE, or a missing one, never survives a run
+/// (review M-5). Any failure refuses the run.
+fn ensure_snapshots_dir(dir: &Path, owner_sid: Option<&str>) -> DrivecapResult<()> {
+    let sddl = snapshots_dir_sddl(owner_sid);
+    ensure_store_subdir(dir, &sddl, &|d| {
+        reset_dir_dacl(d, &sddl)?;
+        verify_store_dir(d)
+    })
 }
 
 fn refuse(e: &crate::error::DrivecapError) -> i32 {
@@ -485,11 +497,7 @@ fn prepare_verified_store() -> DrivecapResult<Prepared> {
         token_owner()?
     };
     let snapshots = paths::snapshot_root();
-    ensure_store_subdir(
-        &snapshots,
-        &snapshots_dir_sddl(owner.sid.as_deref()),
-        &verify_store_dir,
-    )?;
+    ensure_snapshots_dir(&snapshots, owner.sid.as_deref())?;
     Ok((HelperFsStore::new(snapshots), owner, log_file))
 }
 

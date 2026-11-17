@@ -273,6 +273,63 @@ pub fn ensure_store_subdir(
     create_verified(dir, sddl, &|_| Ok(()), check)
 }
 
+/// Reset `dir`'s DACL to the (protected) DACL of `sddl`, re-propagating
+/// its inheritable ACEs to everything below, so a stale ACE (a previous
+/// owner's read, or none) does not survive (review M-5). `dir` must be a
+/// real directory, not a junction. Owner and group are left alone (the
+/// caller verifies the owner afterwards).
+pub fn reset_dir_dacl(dir: &Path, sddl: &str) -> DrivecapResult<()> {
+    use windows::Win32::Security::Authorization::SetNamedSecurityInfoW;
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    dir_owner_and_dacl(dir)?;
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `psd` receives a LocalAlloc'd descriptor, freed below.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut psd,
+            None,
+        )?;
+    }
+    let mut present = windows_core::BOOL(0);
+    let mut defaulted = windows_core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `psd` is a valid descriptor; out-params are locals; `dacl`
+    // points into `psd`, which outlives its use below.
+    let got = unsafe { GetSecurityDescriptorDacl(psd, &mut present, &mut dacl, &mut defaulted) };
+    let result = match got {
+        Err(e) => Err(e.into()),
+        Ok(()) if !present.as_bool() || dacl.is_null() => {
+            Err(DrivecapError::Config(format!("SDDL has no DACL: {sddl}")))
+        }
+        Ok(()) => {
+            // SAFETY: the path string and `dacl` outlive the call.
+            let rc = unsafe {
+                SetNamedSecurityInfoW(
+                    &HSTRING::from(dir),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl),
+                    None,
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(windows::core::Error::from(rc.to_hresult()).into())
+            }
+        }
+    };
+    // SAFETY: frees the descriptor allocated above, exactly once.
+    let _ = unsafe { LocalFree(Some(HLOCAL(psd.0))) };
+    result
+}
+
 /// `parent_check(dir)`, then create `dir` with `sddl` unless it exists,
 /// then `check(dir)`.
 fn create_verified(
@@ -815,6 +872,41 @@ mod tests {
             requests_dir_sddl(USER),
             format!("{STORE_DIR_SDDL}(A;;0x100002;;;{USER})")
         );
+    }
+
+    #[test]
+    fn reset_dir_dacl_replaces_a_stale_dacl_down_the_tree() {
+        // A user-settable SDDL: full control for us, and an inheritable
+        // read for Everyone standing in for "the current owner's FR".
+        let (me, _) = token_identity().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let snaps = dir.path().join("snapshots");
+        std::fs::create_dir_all(snaps.join("vol")).unwrap();
+        std::fs::write(snaps.join("vol").join("1-daily.json"), b"{}").unwrap();
+        let sddl = format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;WD)");
+        reset_dir_dacl(&snaps, &sddl).unwrap();
+        let (_, aces) = dir_owner_and_dacl(&snaps).unwrap();
+        assert!(
+            aces.iter().any(|a| a.sid == "S-1-1-0" && a.mask == FR),
+            "{aces:?}"
+        );
+        let h = OwnedHandle::open(
+            &snaps.join("vol").join("1-daily.json"),
+            READ_CONTROL,
+            FILE_SHARE_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .unwrap();
+        let (_, file_aces) = owner_and_dacl(h.0).unwrap();
+        assert!(
+            file_aces
+                .iter()
+                .any(|a| a.sid == "S-1-1-0" && a.flags & 0x10 != 0),
+            "inherited by children: {file_aces:?}"
+        );
+        // A missing directory is refused (as is a junction: no-follow check).
+        assert!(reset_dir_dacl(&dir.path().join("absent"), &sddl).is_err());
     }
 
     #[test]
