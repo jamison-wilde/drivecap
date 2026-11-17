@@ -1,0 +1,407 @@
+//! Handle-based file operations inside the helper's store (ADR-0005):
+//! taking request files (read and delete through one no-follow handle),
+//! reading admin-only store files, and atomic snapshot writes (temp file,
+//! then rename by handle).
+
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::mem::ManuallyDrop;
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::io::FromRawHandle as _;
+use std::path::{Path, PathBuf};
+
+use drivecap_snap::snapshot::{SnapError, SnapMeta, Snapshot};
+use drivecap_snap::store::{
+    FsStore, PruneOutcome, SnapStore, TEMP_SUFFIX, snapshot_file_name, volume_dir_name,
+};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_MODE, FileDispositionInfo,
+    FileRenameInfo, OPEN_EXISTING, SetFileInformationByHandle,
+};
+use windows::core::HSTRING;
+
+use super::{
+    AclPolicy, FILE_READ_ATTRIBUTES, OwnedHandle, READ_CONTROL, STORE_POLICY, SYNCHRONIZE,
+    check_acl, check_file_identity, dir_owner_and_dacl, owner_and_dacl,
+};
+use crate::error::{DrivecapError, DrivecapResult};
+use crate::snapshot_requests::MAX_REQUEST_BYTES;
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const DELETE: u32 = 0x0001_0000;
+
+/// Take one request file: open it without following a reparse point and
+/// with no sharing (a file still being written is skipped this run), check
+/// on that handle that it is a plain file with one link, read it, and
+/// delete it through the same handle.
+///
+/// `Ok(text)` when read and deleted. `Err(why)` otherwise: a link, a
+/// directory or an unopenable entry is left in place; a plain file over
+/// [`MAX_REQUEST_BYTES`] or not UTF-8 is deleted unread.
+pub fn take_request(path: &Path) -> Result<String, String> {
+    let h = OwnedHandle::open(
+        path,
+        GENERIC_READ | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_MODE(0),
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map_err(|e| format!("not opened ({e}); left in place"))?;
+    let info = h.info().map_err(|e| format!("{e}; left in place"))?;
+    check_file_identity(info.dwFileAttributes, info.nNumberOfLinks)
+        .map_err(|m| format!("{m}; left in place"))?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let body = if size > MAX_REQUEST_BYTES as u64 {
+        Err(format!(
+            "{size} bytes (limit {MAX_REQUEST_BYTES}); deleted unread"
+        ))
+    } else {
+        read_capped(&h, MAX_REQUEST_BYTES)
+            .and_then(|b| String::from_utf8(b).map_err(|_| "not UTF-8; deleted".to_string()))
+    };
+    delete_on_close(h.0).map_err(|e| format!("delete failed ({e})"))?;
+    body
+}
+
+/// Read at most `max + 1` bytes from `h` (one more than allowed, so a file
+/// that grew past `max` since its size was read is caught).
+fn read_capped(h: &OwnedHandle, max: usize) -> Result<Vec<u8>, String> {
+    // SAFETY: borrows the valid handle for these reads; ManuallyDrop keeps
+    // the File from closing it (OwnedHandle does).
+    let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(h.0.0) });
+    let mut buf = Vec::new();
+    (&mut *f)
+        .take(max as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed ({e}); deleted"))?;
+    if buf.len() > max {
+        return Err(format!("over {max} bytes; deleted"));
+    }
+    Ok(buf)
+}
+
+/// Mark the file behind `h` for deletion when its last handle closes.
+fn delete_on_close(h: HANDLE) -> DrivecapResult<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `info` is a valid FILE_DISPOSITION_INFO of the size passed.
+    unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )?;
+    }
+    Ok(())
+}
+
+/// Read an admin-only store file (`owner.json`): opened no-follow, it must
+/// pass [`check_file_identity`] and [`STORE_POLICY`] on that handle and be
+/// at most `max_bytes`. `Ok(None)` when it does not exist.
+pub fn read_store_file(path: &Path, max_bytes: usize) -> DrivecapResult<Option<Vec<u8>>> {
+    read_file(path, max_bytes, Some(&STORE_POLICY))
+}
+
+/// [`read_store_file`]'s mechanics; `policy: None` skips only the owner
+/// and DACL check (tests on user-owned temp files).
+fn read_file(
+    path: &Path,
+    max_bytes: usize,
+    policy: Option<&AclPolicy>,
+) -> DrivecapResult<Option<Vec<u8>>> {
+    let refuse = |m: String| DrivecapError::Config(format!("{}: {m}", path.display()));
+    let h = match OwnedHandle::open(
+        path,
+        GENERIC_READ | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        super::FILE_SHARE_READ,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    ) {
+        Ok(h) => h,
+        Err(DrivecapError::Win32(e)) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let info = h.info()?;
+    check_file_identity(info.dwFileAttributes, info.nNumberOfLinks).map_err(refuse)?;
+    if let Some(policy) = policy {
+        let (owner, aces) = owner_and_dacl(h.0)?;
+        check_acl(&owner, &aces, policy).map_err(refuse)?;
+    }
+    read_capped(&h, max_bytes).map(Some).map_err(refuse)
+}
+
+fn is_not_found(e: &windows::core::Error) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    e.code() == ERROR_FILE_NOT_FOUND.to_hresult() || e.code() == ERROR_PATH_NOT_FOUND.to_hresult()
+}
+
+/// Write `bytes` to `dir\name` atomically: a fresh `<name>.tmp` (any stale
+/// one deleted through a no-follow handle first), flushed, checked to be a
+/// plain single-link file, then renamed over `name` through its own
+/// handle. On failure the temp is deleted and `name` is untouched.
+pub fn write_store_file(dir: &Path, name: &str, bytes: &[u8]) -> DrivecapResult<()> {
+    let tmp = dir.join(format!("{name}{TEMP_SUFFIX}"));
+    remove_stale(&tmp)?;
+    let h = OwnedHandle::open(
+        &tmp,
+        GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_MODE(0),
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let written = write_and_rename(&h, &tmp, &dir.join(name), bytes);
+    if written.is_err() {
+        // Best effort: the handle closes below either way.
+        let _ = delete_on_close(h.0);
+    }
+    written
+}
+
+fn write_and_rename(
+    h: &OwnedHandle,
+    tmp: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> DrivecapResult<()> {
+    let info = h.info()?;
+    check_file_identity(info.dwFileAttributes, info.nNumberOfLinks)
+        .map_err(|m| DrivecapError::Config(format!("{}: {m}", tmp.display())))?;
+    // SAFETY: borrows the valid handle; ManuallyDrop leaves closing to `h`.
+    let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(h.0.0) });
+    f.write_all(bytes).map_err(|e| DrivecapError::io(tmp, e))?;
+    f.sync_all().map_err(|e| DrivecapError::io(tmp, e))?;
+    rename_by_handle(h.0, target)
+}
+
+/// Rename the open file `h` to `target` (full path), replacing it.
+fn rename_by_handle(h: HANDLE, target: &Path) -> DrivecapResult<()> {
+    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let base = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = base + (name.len() + 1) * 2;
+    // u64 storage keeps the struct's pointer alignment.
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zeroed, aligned and `size` bytes long, enough for
+    // the header plus the name and a NUL; it outlives the call.
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        let dst = buf.as_mut_ptr().cast::<u8>().add(base).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+        SetFileInformationByHandle(h, FileRenameInfo, info.cast_const().cast(), size as u32)?;
+    }
+    Ok(())
+}
+
+/// Delete `path` if present, through a no-follow handle (a planted link is
+/// deleted as a link, its target untouched).
+fn remove_stale(path: &Path) -> DrivecapResult<()> {
+    match OwnedHandle::open(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_MODE(0),
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    ) {
+        Ok(h) => delete_on_close(h.0),
+        Err(DrivecapError::Win32(e)) if is_not_found(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The helper's [`SnapStore`]: [`FsStore`] for listing, loading and
+/// retention, with saves through [`write_store_file`] into a volume
+/// directory checked on a no-follow handle.
+pub struct HelperFsStore {
+    fs: FsStore,
+    verify_acl: bool,
+}
+
+impl HelperFsStore {
+    /// The store at `root` (`%ProgramData%\Drivecap\snapshots`), already
+    /// verified by the caller; each volume directory must also pass
+    /// [`STORE_POLICY`].
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        HelperFsStore {
+            fs: FsStore::new(root),
+            verify_acl: true,
+        }
+    }
+
+    /// Debug-only store under a developer folder (`helper --once
+    /// --store-root`): volume directories are still checked to be real
+    /// directories, but not for their owner and DACL.
+    #[cfg(debug_assertions)]
+    pub fn unverified(root: impl Into<PathBuf>) -> Self {
+        HelperFsStore {
+            fs: FsStore::new(root),
+            verify_acl: false,
+        }
+    }
+
+    /// The volume's directory, created (inheriting the store's DACL) if
+    /// absent, then checked.
+    fn volume_dir(&self, volume_id: &str) -> DrivecapResult<PathBuf> {
+        let name = volume_dir_name(volume_id).map_err(|e| DrivecapError::Config(e.to_string()))?;
+        let dir = self.fs.root.join(name);
+        // SAFETY: the path string outlives the call; default security
+        // inherits the store directory's ACEs.
+        if let Err(e) = unsafe { CreateDirectoryW(&HSTRING::from(dir.as_path()), None) }
+            && e.code() != ERROR_ALREADY_EXISTS.to_hresult()
+        {
+            return Err(e.into());
+        }
+        let (owner, aces) = dir_owner_and_dacl(&dir)?;
+        if self.verify_acl {
+            check_acl(&owner, &aces, &STORE_POLICY)
+                .map_err(|m| DrivecapError::Config(format!("store {}: {m}", dir.display())))?;
+        }
+        Ok(dir)
+    }
+}
+
+impl SnapStore for HelperFsStore {
+    fn list(&self, volume_id: &str) -> Vec<SnapMeta> {
+        self.fs.list(volume_id)
+    }
+
+    fn load(&self, meta: &SnapMeta) -> Result<Snapshot, SnapError> {
+        self.fs.load(meta)
+    }
+
+    fn save(&self, s: &Snapshot) -> Result<(), SnapError> {
+        let as_io = |e: DrivecapError| SnapError::Io(std::io::Error::other(e.to_string()));
+        let bytes = s.to_json()?;
+        let dir = self.volume_dir(&s.volume_id).map_err(as_io)?;
+        write_store_file(&dir, &snapshot_file_name(s.taken_unix, s.reason), &bytes).map_err(as_io)
+    }
+
+    fn prune(&self, now_unix: i64) -> PruneOutcome {
+        self.fs.prune(now_unix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_is_read_and_deleted_by_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::write(&p, br#"{"volumes":[],"reason":"daily"}"#).unwrap();
+        assert_eq!(
+            take_request(&p).unwrap(),
+            r#"{"volumes":[],"reason":"daily"}"#
+        );
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn hardlinked_request_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::hard_link(&victim, &p).unwrap();
+        let why = take_request(&p).unwrap_err();
+        assert!(why.contains("hard links"), "{why}");
+        assert!(p.exists());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn oversized_request_is_deleted_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::write(&p, vec![b' '; MAX_REQUEST_BYTES + 1]).unwrap();
+        let why = take_request(&p).unwrap_err();
+        assert!(why.contains("deleted unread"), "{why}");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn directory_request_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::create_dir(&p).unwrap();
+        assert!(take_request(&p).is_err());
+        assert!(p.is_dir());
+    }
+
+    #[test]
+    fn request_still_open_elsewhere_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("1.json");
+        std::fs::write(&p, b"{}").unwrap();
+        let _writer = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        assert!(take_request(&p).is_err());
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn store_file_read_refuses_a_user_owned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("owner.json");
+        std::fs::write(&p, b"{}").unwrap();
+        let e = read_store_file(&p, 4096).unwrap_err().to_string();
+        assert!(e.contains("is not SYSTEM or Administrators"), "{e}");
+        assert_eq!(read_file(&p, 4096, None).unwrap().unwrap(), b"{}");
+        assert!(read_file(&p, 1, None).is_err(), "over the cap");
+        assert_eq!(
+            read_store_file(&dir.path().join("absent.json"), 10).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn atomic_write_creates_then_replaces_without_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_file(dir.path(), "a.json", b"one").unwrap();
+        write_store_file(dir.path(), "a.json", b"two").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("a.json")).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.json")]);
+    }
+
+    #[test]
+    fn atomic_write_deletes_a_stale_temp_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        // A hard link planted at the temp name: removed as a link only.
+        std::fs::hard_link(&victim, dir.path().join(format!("a.json{TEMP_SUFFIX}"))).unwrap();
+        write_store_file(dir.path(), "a.json", b"new").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.path().join("a.json")).unwrap(), b"new");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn unverified_store_saves_where_fs_store_lists() {
+        use drivecap_snap::snapshot::{Reason, SNAPSHOT_VERSION};
+        let dir = tempfile::tempdir().unwrap();
+        let store = HelperFsStore::unverified(dir.path());
+        let s = Snapshot {
+            version: SNAPSHOT_VERSION,
+            volume_id: r"\\?\Volume{4c1b2a3d-1111-2222-3333-444455556666}\".into(),
+            mount: r"C:\".into(),
+            taken_unix: 1_800_000_000,
+            reason: Reason::Request,
+            volume_total: 10,
+            volume_free: 5,
+            tree: Default::default(),
+        };
+        store.save(&s).unwrap();
+        let listed = FsStore::new(dir.path()).list(&s.volume_id);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(store.load(&listed[0]).unwrap(), s);
+    }
+}

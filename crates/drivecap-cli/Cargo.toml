@@ -11,6 +11,7 @@ name = "drivecap"
 path = "src/bin/drivecap.rs"
 
 [dependencies]
+drivecap-snap = { path = "../drivecap-snap" }
 clap = { version = "4", features = ["derive"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +30,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Variant",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_ProcessStatus",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_Storage_FileSystem",
@@ -46,6 +48,7 @@ windows = { version = "0.61", features = [
 version = "0.61"
 
 [dev-dependencies]
+drivecap-snap = { path = "../drivecap-snap", features = ["testgen"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.build-dependencies]

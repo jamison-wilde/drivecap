@@ -46,7 +46,7 @@ pub fn write_proof() -> DrivecapResult<PathBuf> {
 }
 
 /// (user SID string, token elevated?) for this process.
-fn token_identity() -> DrivecapResult<(String, bool)> {
+pub fn token_identity() -> DrivecapResult<(String, bool)> {
     let mut token = HANDLE::default();
     // SAFETY: out-param is a valid local; the handle is closed below.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };

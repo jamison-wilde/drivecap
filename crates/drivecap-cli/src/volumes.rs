@@ -489,7 +489,7 @@ fn volume_guids() -> Vec<String> {
 
 /// Mount paths of `guid` (`C:\`, `C:\dev\`), from the NUL-separated list
 /// `GetVolumePathNamesForVolumeNameW` returns. Empty on failure.
-fn mount_paths(guid: &str) -> Vec<String> {
+pub fn mount_paths(guid: &str) -> Vec<String> {
     let w = wide(guid);
     let mut len = 0u32;
     // SAFETY: `w` is NUL-terminated; a null buffer only asks for the size.

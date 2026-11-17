@@ -10,6 +10,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Exposes `mft::testgen` (synthetic MFT records) to downstream tests.
+testgen = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

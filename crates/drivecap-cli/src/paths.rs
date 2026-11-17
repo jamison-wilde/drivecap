@@ -44,12 +44,29 @@ pub fn program_data_dir() -> PathBuf {
 }
 
 /// `%ProgramData%\Drivecap\helper.log` — the helper's log.
-pub fn helper_log_path() -> PathBuf {
+pub fn helper_log() -> PathBuf {
     crate::log::log_path_for(
         crate::log::LogMode::Helper,
         &std::env::temp_dir(),
         &program_data_root(),
     )
+}
+
+/// `%ProgramData%\Drivecap\snapshots\` — snapshot files, one folder per
+/// volume.
+pub fn snapshot_root() -> PathBuf {
+    program_data_dir().join("snapshots")
+}
+
+/// `%ProgramData%\Drivecap\requests\` — the tray app's snapshot
+/// requests ([`crate::snapshot_requests`]).
+pub fn requests_dir() -> PathBuf {
+    program_data_dir().join("requests")
+}
+
+/// `%ProgramData%\Drivecap\owner.json` — the owner's SID and profile.
+pub fn owner_json() -> PathBuf {
+    program_data_dir().join("owner.json")
 }
 
 /// `~/.drivecap/position.json` — saved card position.
@@ -78,9 +95,17 @@ mod tests {
 
     #[test]
     fn helper_log_lives_in_the_program_data_store() {
-        let p = helper_log_path();
+        let p = helper_log();
         assert_eq!(p.parent().unwrap(), program_data_dir().as_path());
         assert_eq!(p.file_name().unwrap().to_str(), Some("helper.log"));
+    }
+
+    #[test]
+    fn helper_store_entries_live_in_the_program_data_store() {
+        for p in [snapshot_root(), requests_dir(), owner_json()] {
+            assert_eq!(p.parent().unwrap(), program_data_dir().as_path());
+        }
+        assert!(requests_dir().ends_with("requests"));
     }
 
     #[test]

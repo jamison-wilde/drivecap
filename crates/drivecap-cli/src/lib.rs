@@ -56,6 +56,13 @@
 //!   dismissal rules, the popup window class and its renderer.
 //! - [`font`] — `ChooseFontW` font picker.
 //!
+//! **Snapshot helper** (elevated, ADR-0004/0005):
+//! - [`snapshot_requests`] — request file format and validation (pure).
+//! - [`mft_source`] — raw `$MFT` reader behind the `MftSource` seam.
+//! - [`helper`] — `drivecap helper`: drain requests, snapshot, prune, exit.
+//! - [`helper_store`] — the protected store, its ACL checks and file I/O.
+//! - [`helper_task`] — starting the helper through its scheduled task.
+//!
 //! ## Where to read next
 //!
 //! - `docs/adrs/README.md` — architectural decision records.
@@ -70,6 +77,7 @@ pub mod contextmenu;
 pub mod controller;
 pub mod error;
 pub mod font;
+pub mod helper;
 #[cfg(debug_assertions)]
 pub mod helper_proof;
 pub mod helper_store;
@@ -77,6 +85,7 @@ pub mod helper_task;
 pub mod layout;
 pub mod log;
 pub mod menu;
+pub mod mft_source;
 pub mod model;
 pub mod net_probe;
 pub mod paint;
@@ -88,6 +97,7 @@ pub mod position;
 pub mod presence;
 pub mod raster;
 pub mod single_instance;
+pub mod snapshot_requests;
 pub mod theme;
 pub mod tray;
 pub mod visibility;

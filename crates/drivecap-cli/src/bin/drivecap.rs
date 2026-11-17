@@ -30,8 +30,10 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, Free
 use drivecap_cli::alerts::{Zone, zone_for};
 use drivecap_cli::card_wnd;
 use drivecap_cli::config::Config;
+use drivecap_cli::helper;
 #[cfg(debug_assertions)]
 use drivecap_cli::helper_proof;
+#[cfg(debug_assertions)]
 use drivecap_cli::helper_store;
 use drivecap_cli::log::{self as drivecap_log, LogLevel};
 use drivecap_cli::model::format_free;
@@ -74,6 +76,16 @@ enum Cmd {
         #[cfg(debug_assertions)]
         #[arg(long)]
         proof: bool,
+        /// Debug builds only (live checks): snapshot this mount (C:\,
+        /// C:\dev\) without a request file; print timing and coverage
+        #[cfg(debug_assertions)]
+        #[arg(long, value_name = "MOUNT")]
+        once: Option<String>,
+        /// Debug builds only, with --once: use this folder as the store
+        /// instead of %ProgramData%\Drivecap (no ACL checks)
+        #[cfg(debug_assertions)]
+        #[arg(long, value_name = "DIR", requires = "once")]
+        store_root: Option<std::path::PathBuf>,
     },
 }
 
@@ -83,9 +95,20 @@ fn main() {
         Cmd::Run => run(cli.log_level),
         Cmd::Status => status(),
         #[cfg(debug_assertions)]
-        Cmd::Helper { proof } => helper(cli.log_level, proof),
+        Cmd::Helper {
+            proof,
+            once,
+            store_root,
+        } => {
+            if proof {
+                helper_proof_main(cli.log_level);
+                return;
+            }
+            let dev = once.map(|mount| helper::DevOnce { mount, store_root });
+            std::process::exit(helper::main(cli.log_level, dev));
+        }
         #[cfg(not(debug_assertions))]
-        Cmd::Helper {} => helper(cli.log_level, false),
+        Cmd::Helper {} => std::process::exit(helper::main(cli.log_level)),
     }
 }
 
@@ -115,36 +138,26 @@ fn run(level: LogLevel) {
     }
 }
 
-/// Elevated helper entry. Runs as SYSTEM under the scheduled task, so it
-/// never logs to `%TEMP%` (a SYSTEM temp is user-writable): only to
-/// `%ProgramData%\Drivecap\helper.log` inside the verified store, or not
-/// at all when the store is refused (ADR-0005). Takes no arguments in
-/// release builds; clap rejects any extra argv. Snapshotting arrives with
-/// the snapshot crate; for now only the debug-only `--proof` does
-/// anything.
-fn helper(level: LogLevel, proof: bool) {
+/// Debug builds only (ADR-0004 elevation proof): write the token identity
+/// to `%ProgramData%\Drivecap\proof.txt` under the helper's store checks.
+/// The real helper is [`helper::main`]: it runs as SYSTEM, logs only to
+/// the verified `helper.log` (never `%TEMP%`), and takes no arguments in
+/// release builds (clap rejects any extra argv).
+#[cfg(debug_assertions)]
+fn helper_proof_main(level: LogLevel) {
     let log_file = helper_store::open_helper_log();
     let store_ok = log_file.is_ok();
     drivecap_log::init_helper(level, log_file.ok());
     if !store_ok {
-        // Store refused (squatted, wrong owner/DACL, junction): no safe
-        // place to log, so the exit code (the task's Last Run Result) is
-        // the only signal.
         std::process::exit(helper_store::HELPER_EXIT_STORE_REFUSED);
     }
-    #[cfg(debug_assertions)]
-    if proof {
-        match helper_proof::write_proof() {
-            Ok(path) => log::info!("helper: wrote {}", path.display()),
-            Err(e) => {
-                log::error!("helper: proof failed: {e}");
-                std::process::exit(1);
-            }
+    match helper_proof::write_proof() {
+        Ok(path) => log::info!("helper: wrote {}", path.display()),
+        Err(e) => {
+            log::error!("helper: proof failed: {e}");
+            std::process::exit(1);
         }
-        return;
     }
-    let _ = proof;
-    log::warn!("helper: snapshot not implemented yet; exiting");
 }
 
 /// Diagnostic table: watched volumes (`letter  label  free  zone  id`),
@@ -208,9 +221,38 @@ mod tests {
     #[test]
     fn helper_subcommand_parses_proof_flag() {
         let cli = Cli::try_parse_from(["drivecap", "helper", "--proof"]).expect("parses");
-        assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: true })));
+        assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: true, .. })));
         let cli = Cli::try_parse_from(["drivecap", "helper"]).expect("parses");
-        assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: false })));
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Helper {
+                proof: false,
+                once: None,
+                store_root: None
+            })
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn helper_once_takes_a_mount_and_store_root_needs_once() {
+        let args = [
+            "drivecap",
+            "helper",
+            "--once",
+            r"C:\dev",
+            "--store-root",
+            r"C:\x",
+        ];
+        let Some(Cmd::Helper {
+            once, store_root, ..
+        }) = Cli::try_parse_from(args).expect("parses").cmd
+        else {
+            panic!("not the helper subcommand");
+        };
+        assert_eq!(once.as_deref(), Some(r"C:\dev"));
+        assert_eq!(store_root, Some(std::path::PathBuf::from(r"C:\x")));
+        assert!(Cli::try_parse_from(["drivecap", "helper", "--store-root", r"C:\x"]).is_err());
     }
 
     #[test]

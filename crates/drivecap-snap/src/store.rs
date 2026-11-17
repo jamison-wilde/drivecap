@@ -215,7 +215,16 @@ fn file_name(taken_unix: i64, reason: Reason) -> String {
     format!("{taken_unix}-{}.json", reason.as_str())
 }
 
-const TEMP_SUFFIX: &str = ".tmp";
+/// A snapshot's file name in its volume directory,
+/// `<taken_unix>-<reason>.json` (for stores that write files their own
+/// way, such as the helper's by-handle writer).
+pub fn snapshot_file_name(taken_unix: i64, reason: Reason) -> String {
+    file_name(taken_unix, reason)
+}
+
+/// Suffix of a save's temp file (`<name>.json.tmp`); [`FsStore::prune`]
+/// sweeps leftovers with this suffix.
+pub const TEMP_SUFFIX: &str = ".tmp";
 
 impl FsStore {
     /// A store rooted at `root`.

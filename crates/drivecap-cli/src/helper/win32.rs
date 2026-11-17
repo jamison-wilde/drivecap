@@ -1,0 +1,499 @@
+//! Win32 side of `drivecap helper`: store checks, the single-instance
+//! mutex, `owner.json`, volume enumeration and the production seams.
+
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::HSTRING;
+
+use super::{
+    HelperEnv, HelperOutcome, MAX_OWNER_JSON_BYTES, MAX_REQUESTS_PER_RUN,
+    MIN_SNAPSHOT_INTERVAL_SECS, NtfsVolume, Owner, RequestQueue, ntfs_only, parse_owner_json,
+    resolve_owner, run,
+};
+use crate::clock::SystemClock;
+use crate::error::DrivecapResult;
+use crate::helper_store::{
+    self, HELPER_EXIT_STORE_REFUSED, HelperFsStore, ensure_store_subdir, is_sid_string,
+    read_store_file, requests_dir_sddl, snapshots_dir_sddl, take_request, verify_requests_dir,
+    verify_store_dir,
+};
+use crate::log::{self as drivecap_log, LogLevel};
+use crate::mft_source::{MftSource, Win32MftSource, volume_device_path};
+use crate::paths;
+use crate::single_instance::{self, Instance};
+use crate::snapshot_requests::request_order_key;
+use crate::volumes::{self, VolumeSource as _, Win32Volumes};
+
+/// Held while a helper runs: `IgnoreNew` does not bind
+/// `RunEx(TASK_RUN_IGNORE_CONSTRAINTS)`, so the task alone cannot keep two
+/// helpers apart (ADR-0005).
+pub const HELPER_MUTEX: &str = r"Global\Drivecap-Helper-v1";
+
+/// Debug builds only: `helper --once <mount> [--store-root <dir>]`
+/// snapshots one volume without a request file (live checks).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct DevOnce {
+    /// `C:\` or `C:\dev\` (trailing `\` optional).
+    pub mount: String,
+    /// A developer folder used instead of `%ProgramData%\Drivecap` (no
+    /// ACL checks); `None` uses the verified store.
+    pub store_root: Option<PathBuf>,
+}
+
+/// `drivecap helper`: returns the process exit code — 0, or
+/// [`HELPER_EXIT_STORE_REFUSED`] when the store fails its trust checks
+/// (nothing is written then, the log included).
+pub fn main(level: LogLevel, #[cfg(debug_assertions)] dev: Option<DevOnce>) -> i32 {
+    volumes::suppress_critical_error_dialogs();
+    #[cfg(debug_assertions)]
+    if let Some(dev) = dev {
+        return dev_once(level, dev);
+    }
+    production(level)
+}
+
+fn production(level: LogLevel) -> i32 {
+    // Verifies %ProgramData% before creating Drivecap\ (R2-a), then the
+    // store itself, then opens helper.log no-follow.
+    let Ok(log_file) = helper_store::open_helper_log() else {
+        // No safe place to log: the exit code (the task's Last Run
+        // Result) is the only signal.
+        return HELPER_EXIT_STORE_REFUSED;
+    };
+    drivecap_log::init_helper(level, Some(log_file));
+    log::info!("helper {} starting", env!("CARGO_PKG_VERSION"));
+    let _guard = match single_instance::acquire(HELPER_MUTEX) {
+        Instance::Primary(h) => h,
+        Instance::Secondary => {
+            log::info!("helper: another helper is running; exiting");
+            return 0;
+        }
+    };
+    let owner = match load_owner(&paths::owner_json()) {
+        Ok(o) => o,
+        Err(e) => return refuse(&e),
+    };
+    let sid = owner.sid.as_deref();
+    let snapshots = paths::snapshot_root();
+    if let Err(e) = ensure_store_subdir(&snapshots, &snapshots_dir_sddl(sid), &verify_store_dir) {
+        return refuse(&e);
+    }
+    let queue: Box<dyn RequestQueue> = match sid {
+        Some(sid) => {
+            let dir = paths::requests_dir();
+            let check = |d: &Path| verify_requests_dir(d, sid);
+            if let Err(e) = ensure_store_subdir(&dir, &requests_dir_sddl(sid), &check) {
+                return refuse(&e);
+            }
+            Box::new(Win32RequestQueue { dir })
+        }
+        None => {
+            log::warn!("helper: no owner recorded (owner.json); requests are not read");
+            Box::new(NoRequests)
+        }
+    };
+    let store = HelperFsStore::new(snapshots);
+    let out = run_with(&store, queue.as_ref(), &owner, MIN_SNAPSHOT_INTERVAL_SECS);
+    log_outcome(&out);
+    0
+}
+
+fn refuse(e: &crate::error::DrivecapError) -> i32 {
+    log::error!("helper: store refused: {e}");
+    HELPER_EXIT_STORE_REFUSED
+}
+
+/// [`run`] with the production volume list, reader, free-space query and
+/// clock.
+fn run_with(
+    store: &HelperFsStore,
+    queue: &dyn RequestQueue,
+    owner: &Owner,
+    min_interval_secs: i64,
+) -> HelperOutcome {
+    let volumes = ntfs_volumes();
+    let clock = SystemClock;
+    let env = HelperEnv {
+        volumes: &volumes,
+        requests: queue,
+        space: &volume_space,
+        clock: &clock,
+        owner,
+        min_interval_secs,
+    };
+    run(store, &open_mft, &env)
+}
+
+fn log_outcome(out: &HelperOutcome) {
+    log::info!(
+        "helper: done: {} requests ({} refused), {} snapshots, {} failed, {} rate-limited, {} pruned",
+        out.requests_accepted + out.requests_rejected,
+        out.requests_rejected,
+        out.taken.len(),
+        out.failed.len(),
+        out.rate_limited.len(),
+        out.pruned
+    );
+}
+
+fn open_mft(guid: &str) -> DrivecapResult<Box<dyn MftSource>> {
+    Ok(Box::new(Win32MftSource::open(&volume_device_path(guid))?))
+}
+
+/// The owner from `owner.json` (checked as a store file), its profile
+/// resolved through `ProfileList` when stale. Absent or unparsable → no
+/// owner (logged); a file that fails its trust check → `Err`.
+fn load_owner(path: &Path) -> DrivecapResult<Owner> {
+    let Some(raw) = read_store_file(path, MAX_OWNER_JSON_BYTES)? else {
+        return Ok(Owner::default());
+    };
+    match parse_owner_json(&raw) {
+        Ok(file) => Ok(resolve_owner(file, &profile_list_path, &|p| {
+            Path::new(p).is_dir()
+        })),
+        Err(why) => {
+            log::warn!("helper: {why}");
+            Ok(Owner::default())
+        }
+    }
+}
+
+/// `ProfileImagePath` of `sid` under `HKLM\…\ProfileList`, expanded.
+pub fn profile_list_path(sid: &str) -> Option<String> {
+    if !is_sid_string(sid) {
+        return None;
+    }
+    let key = HSTRING::from(format!(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"
+    ));
+    let value = HSTRING::from("ProfileImagePath");
+    let mut buf = vec![0u16; 520];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is writable for `bytes` bytes; the strings outlive the call.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            &value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if rc.is_err() {
+        log::debug!("helper: ProfileList has no path for {sid}: {rc:?}");
+        return None;
+    }
+    let len = (bytes as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let s = s.trim_end_matches('\0');
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Connected NTFS volumes, lettered and folder-mounted (keyed by GUID).
+fn ntfs_volumes() -> Vec<NtfsVolume> {
+    let candidates = Win32Volumes
+        .connected()
+        .into_iter()
+        .map(|r| {
+            let mount = if r.letter.is_empty() {
+                volumes::mount_paths(&r.id.0)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| r.id.0.clone())
+            } else {
+                r.root.clone()
+            };
+            let fs = file_system_name(&r.id.0);
+            (r.id, mount, fs)
+        })
+        .collect();
+    ntfs_only(candidates)
+}
+
+/// `GetVolumeInformationW`'s file system name (`NTFS`, `exFAT`, …).
+fn file_system_name(root: &str) -> Option<String> {
+    let mut name = [0u16; 64];
+    // SAFETY: the root string outlives the call; `name` is writable.
+    unsafe {
+        GetVolumeInformationW(
+            &HSTRING::from(root),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut name),
+        )
+    }
+    .ok()?;
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+
+/// `(total, free)` bytes of the volume (all free bytes, not the caller's quota).
+fn volume_space(v: &NtfsVolume) -> Option<(u64, u64)> {
+    let (mut total, mut free) = (0u64, 0u64);
+    // SAFETY: the root string outlives the call; out-params are locals.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(v.id.0.as_str()),
+            None,
+            Some(&mut total),
+            Some(&mut free),
+        )
+    }
+    .ok()?;
+    Some((total, free))
+}
+
+/// `requests\`, verified at startup: canonical names only, oldest first,
+/// each taken through [`take_request`].
+struct Win32RequestQueue {
+    dir: PathBuf,
+}
+
+impl RequestQueue for Win32RequestQueue {
+    fn take(&self) -> Vec<(String, Result<String, String>)> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("helper: cannot list {}: {e}", self.dir.display());
+                return Vec::new();
+            }
+        };
+        let mut names: Vec<(u64, String)> = Vec::new();
+        let mut ignored = 0usize;
+        for e in entries.flatten() {
+            match e
+                .file_name()
+                .to_str()
+                .and_then(|n| Some((request_order_key(n)?, n.to_string())))
+            {
+                Some(k) => names.push(k),
+                None => ignored += 1,
+            }
+        }
+        if ignored > 0 {
+            log::warn!("helper: {ignored} entries in requests are not request files; left alone");
+        }
+        names.sort();
+        if names.len() > MAX_REQUESTS_PER_RUN {
+            log::warn!(
+                "helper: {} requests pending; reading the oldest {MAX_REQUESTS_PER_RUN}",
+                names.len()
+            );
+            names.truncate(MAX_REQUESTS_PER_RUN);
+        }
+        names
+            .into_iter()
+            .map(|(_, n)| {
+                let body = take_request(&self.dir.join(&n));
+                (n, body)
+            })
+            .collect()
+    }
+}
+
+struct NoRequests;
+
+impl RequestQueue for NoRequests {
+    fn take(&self) -> Vec<(String, Result<String, String>)> {
+        Vec::new()
+    }
+}
+
+/// `--once`: one synthetic request, never a file.
+#[cfg(debug_assertions)]
+struct OnceQueue(String);
+
+#[cfg(debug_assertions)]
+impl RequestQueue for OnceQueue {
+    fn take(&self) -> Vec<(String, Result<String, String>)> {
+        vec![("--once".into(), Ok(self.0.clone()))]
+    }
+}
+
+/// `helper --once`: snapshot one mount through the normal [`run`] (no
+/// rate limit), into the verified store or a developer `--store-root`,
+/// and print a timing and coverage summary to the console.
+#[cfg(debug_assertions)]
+fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
+    use drivecap_snap::snapshot::Reason;
+
+    use crate::snapshot_requests::request_json;
+
+    let started = std::time::Instant::now();
+    let prepared = match &dev.store_root {
+        None => prepare_verified_store(),
+        Some(root) => prepare_dev_store(root),
+    };
+    let (store, owner, log_file) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            println!("store refused: {e}");
+            return HELPER_EXIT_STORE_REFUSED;
+        }
+    };
+    drivecap_log::init_helper(level, Some(log_file));
+    let _guard = match single_instance::acquire(HELPER_MUTEX) {
+        Instance::Primary(h) => h,
+        Instance::Secondary => {
+            println!("another helper is running");
+            return 1;
+        }
+    };
+    let want = normalize_mount(&dev.mount);
+    let volumes = ntfs_volumes();
+    let Some(vol) = volumes.iter().find(|v| v.mount.eq_ignore_ascii_case(&want)) else {
+        let have: Vec<&str> = volumes.iter().map(|v| v.mount.as_str()).collect();
+        println!("{want} is not a connected NTFS volume (have: {have:?})");
+        return 2;
+    };
+    println!("owner: sid {:?}, profile {:?}", owner.sid, owner.profile);
+    let queue = OnceQueue(request_json(std::slice::from_ref(&vol.id), Reason::Request));
+    let out = run_with(&store, &queue, &owner, 0);
+    log_outcome(&out);
+    print_once_report(&out, started.elapsed());
+    i32::from(!out.failed.is_empty())
+}
+
+#[cfg(debug_assertions)]
+type Prepared = (HelperFsStore, Owner, std::fs::File);
+
+/// The production store checks, as [`production`] runs them.
+#[cfg(debug_assertions)]
+fn prepare_verified_store() -> DrivecapResult<Prepared> {
+    let log_file = helper_store::open_helper_log()?;
+    let owner = load_owner(&paths::owner_json())?;
+    let owner = if owner.sid.is_some() {
+        owner
+    } else {
+        token_owner()?
+    };
+    let snapshots = paths::snapshot_root();
+    ensure_store_subdir(
+        &snapshots,
+        &snapshots_dir_sddl(owner.sid.as_deref()),
+        &verify_store_dir,
+    )?;
+    Ok((HelperFsStore::new(snapshots), owner, log_file))
+}
+
+/// A developer folder: created as needed, no ACL checks (files are still
+/// opened no-follow and identity-checked).
+#[cfg(debug_assertions)]
+fn prepare_dev_store(root: &Path) -> DrivecapResult<Prepared> {
+    let snapshots = root.join("snapshots");
+    std::fs::create_dir_all(&snapshots)
+        .map_err(|e| crate::error::DrivecapError::io(&snapshots, e))?;
+    let log_file = helper_store::open_dev_append(&root.join("helper.log"))?;
+    Ok((
+        HelperFsStore::unverified(snapshots),
+        token_owner()?,
+        log_file,
+    ))
+}
+
+/// With no `owner.json`: the account running `--once`.
+#[cfg(debug_assertions)]
+fn token_owner() -> DrivecapResult<Owner> {
+    let (sid, _) = crate::helper_proof::token_identity()?;
+    let file = super::OwnerFile { sid, profile: None };
+    Ok(resolve_owner(file, &profile_list_path, &|p| {
+        Path::new(p).is_dir()
+    }))
+}
+
+#[cfg(debug_assertions)]
+fn normalize_mount(m: &str) -> String {
+    let mut m = m.trim().to_string();
+    if !m.ends_with('\\') {
+        m.push('\\');
+    }
+    m
+}
+
+#[cfg(debug_assertions)]
+fn print_once_report(out: &HelperOutcome, elapsed: std::time::Duration) {
+    const GB: f64 = 1e9;
+    for r in &out.taken {
+        println!(
+            "{}: {} ms, {} records ({} torn, {} unparsed); tree {:.1} GB vs used {:.1} GB = {:.2} % coverage",
+            r.mount,
+            r.millis,
+            r.records,
+            r.torn,
+            r.unparsed,
+            r.total_allocated as f64 / GB,
+            r.used as f64 / GB,
+            100.0 * r.total_allocated as f64 / (r.used.max(1)) as f64
+        );
+    }
+    for (id, why) in &out.failed {
+        println!("FAILED {}: {why}", id.0);
+    }
+    println!(
+        "elapsed {:.2} s, peak working set {:.1} MB",
+        elapsed.as_secs_f64(),
+        peak_working_set() as f64 / 1e6
+    );
+}
+
+/// This process's peak working set, bytes.
+#[cfg(debug_assertions)]
+fn peak_working_set() -> usize {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `pmc` is a writable PROCESS_MEMORY_COUNTERS of the size passed.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok.as_bool() {
+        pmc.PeakWorkingSetSize
+    } else {
+        0
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_list_finds_the_current_users_profile() {
+        let (sid, _) = crate::helper_proof::token_identity().unwrap();
+        let listed = profile_list_path(&sid).expect("ProfileList entry");
+        let home = std::env::var("USERPROFILE").unwrap();
+        assert!(listed.eq_ignore_ascii_case(&home), "{listed} vs {home}");
+        assert!(!listed.contains('%'), "expanded: {listed}");
+    }
+
+    #[test]
+    fn profile_list_refuses_non_sids() {
+        assert_eq!(profile_list_path(r"S-1-5-18\..\..\x"), None);
+        assert_eq!(profile_list_path(""), None);
+    }
+
+    #[test]
+    fn connected_system_volume_is_ntfs() {
+        let vols = ntfs_volumes();
+        assert!(
+            vols.iter().any(|v| v.mount.eq_ignore_ascii_case(r"C:\")),
+            "{vols:?}"
+        );
+        assert!(vols.iter().all(|v| v.id.0.starts_with(r"\\?\Volume{")));
+    }
+
+    #[test]
+    fn once_mounts_normalize() {
+        assert_eq!(normalize_mount(r"C:"), r"C:\");
+        assert_eq!(normalize_mount(r"C:\dev"), r"C:\dev\");
+        assert_eq!(normalize_mount(r"C:\dev\"), r"C:\dev\");
+    }
+}

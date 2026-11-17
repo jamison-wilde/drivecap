@@ -14,8 +14,10 @@
 //! [`parse_runlist`] / [`unnamed_data_runlist`] decode data runs, used to
 //! find `$MFT`'s own extents from record 0.
 
-#[cfg(test)]
-mod testgen;
+/// Synthetic record builder: unit tests here, and `drivecap-cli` tests
+/// through the `testgen` feature.
+#[cfg(any(test, feature = "testgen"))]
+pub mod testgen;
 
 /// Mask selecting the 48-bit record index from a file reference (the top
 /// 16 bits are the sequence number).

@@ -5,15 +5,15 @@
 //! applied) or the on-disk form (sector tails replaced by the update sequence
 //! number, as read from the volume).
 
-pub(crate) const RECORD_SIZE: usize = 1024;
-pub(crate) const STRIDE: usize = 512;
+pub const RECORD_SIZE: usize = 1024;
+pub const STRIDE: usize = 512;
 const USA_OFFSET: usize = 48;
 const USA_COUNT: usize = RECORD_SIZE / STRIDE + 1;
 const FIRST_ATTR: usize = 56;
-pub(crate) const USN: u16 = 0x0A0B;
+pub const USN: u16 = 0x0A0B;
 
 /// Options for a non-resident attribute (`$DATA` unless `ty` says otherwise).
-pub(crate) struct NonResident<'a> {
+pub struct NonResident<'a> {
     pub ty: u32,
     pub name: &'a str,
     pub start_vcn: u64,
@@ -39,7 +39,7 @@ impl Default for NonResident<'_> {
     }
 }
 
-pub(crate) struct RecordBuilder {
+pub struct RecordBuilder {
     flags: u16,
     seq: u16,
     base_ref: u64,
@@ -75,7 +75,7 @@ fn resident_attr(ty: u32, name: &str, value: &[u8]) -> Vec<u8> {
 }
 
 impl RecordBuilder {
-    pub(crate) fn file() -> Self {
+    pub fn file() -> Self {
         RecordBuilder {
             flags: 0x0001,
             seq: 1,
@@ -84,29 +84,29 @@ impl RecordBuilder {
         }
     }
 
-    pub(crate) fn dir() -> Self {
+    pub fn dir() -> Self {
         RecordBuilder {
             flags: 0x0003,
             ..Self::file()
         }
     }
 
-    pub(crate) fn not_in_use(mut self) -> Self {
+    pub fn not_in_use(mut self) -> Self {
         self.flags &= !0x0001;
         self
     }
 
-    pub(crate) fn seq(mut self, seq: u16) -> Self {
+    pub fn seq(mut self, seq: u16) -> Self {
         self.seq = seq;
         self
     }
 
-    pub(crate) fn extension_of(mut self, base: u64, base_seq: u16) -> Self {
+    pub fn extension_of(mut self, base: u64, base_seq: u16) -> Self {
         self.base_ref = base | (u64::from(base_seq) << 48);
         self
     }
 
-    pub(crate) fn std_info(mut self, modified_filetime: u64, file_attrs: u32) -> Self {
+    pub fn std_info(mut self, modified_filetime: u64, file_attrs: u32) -> Self {
         let mut v = vec![0u8; 72];
         put(&mut v, 0, &(modified_filetime - 1).to_le_bytes()); // created
         put(&mut v, 8, &modified_filetime.to_le_bytes());
@@ -120,7 +120,7 @@ impl RecordBuilder {
     /// `namespace`: 0 POSIX, 1 Win32, 2 DOS, 3 Win32 & DOS. The parent
     /// reference gets a sequence number in its top 16 bits, which the parser
     /// must mask off.
-    pub(crate) fn file_name(mut self, parent: u64, name: &str, namespace: u8) -> Self {
+    pub fn file_name(mut self, parent: u64, name: &str, namespace: u8) -> Self {
         let n = utf16le(name);
         let mut v = vec![0u8; 66 + n.len()];
         put(&mut v, 0, &(parent | (7u64 << 48)).to_le_bytes());
@@ -131,13 +131,13 @@ impl RecordBuilder {
         self
     }
 
-    pub(crate) fn resident_data(mut self, name: &str, len: usize) -> Self {
+    pub fn resident_data(mut self, name: &str, len: usize) -> Self {
         self.attrs
             .push(resident_attr(0x80, name, &vec![0x5Au8; len]));
         self
     }
 
-    pub(crate) fn nonresident_data(mut self, o: NonResident<'_>) -> Self {
+    pub fn nonresident_data(mut self, o: NonResident<'_>) -> Self {
         let name = utf16le(o.name);
         let header = if o.total_allocated.is_some() { 72 } else { 64 };
         let run_off = align8(header + name.len());
@@ -164,13 +164,13 @@ impl RecordBuilder {
         self
     }
 
-    pub(crate) fn attribute_list(mut self) -> Self {
+    pub fn attribute_list(mut self) -> Self {
         self.attrs.push(resident_attr(0x20, "", &[0u8; 32]));
         self
     }
 
     /// In-memory form: fixups already applied.
-    pub(crate) fn build(&self) -> Vec<u8> {
+    pub fn build(&self) -> Vec<u8> {
         let mut r = vec![0u8; RECORD_SIZE];
         put(&mut r, 0, b"FILE");
         put(&mut r, 4, &(USA_OFFSET as u16).to_le_bytes());
@@ -199,7 +199,7 @@ impl RecordBuilder {
     }
 
     /// On-disk form: every sector's last two bytes replaced by the USN.
-    pub(crate) fn build_on_disk(&self) -> Vec<u8> {
+    pub fn build_on_disk(&self) -> Vec<u8> {
         let mut r = self.build();
         for i in 1..USA_COUNT {
             put(&mut r, i * STRIDE - 2, &USN.to_le_bytes());

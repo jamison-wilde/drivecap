@@ -36,6 +36,9 @@ use windows::core::{HSTRING, PWSTR};
 
 use crate::error::{DrivecapError, DrivecapResult};
 
+mod files;
+pub use files::*;
+
 /// LocalSystem.
 pub const SID_SYSTEM: &str = "S-1-5-18";
 /// BUILTIN\Administrators.
@@ -151,6 +154,75 @@ pub fn check_acl(owner: &str, aces: &[AceInfo], policy: &AclPolicy) -> Result<()
     Ok(())
 }
 
+/// Rights the owner holds on `requests\` (add-file and synchronize, with
+/// no inheritance): create a request, never list, read or delete others.
+pub const REQUESTS_OWNER_MASK: u32 = 0x0010_0002;
+/// OBJECT_, CONTAINER_, NO_PROPAGATE_ and INHERIT_ONLY_ACE.
+const INHERIT_FLAGS: u8 = 0x0F;
+
+/// `requests\`: owned by SYSTEM or Administrators; `owner_sid` may hold at
+/// most [`REQUESTS_OWNER_MASK`], through a non-inheritable ACE; every other
+/// SID nothing at all (ADR-0005).
+pub fn check_requests_acl(owner: &str, aces: &[AceInfo], owner_sid: &str) -> Result<(), String> {
+    let trusted = |sid: &str| STORE_POLICY.trusted.contains(&sid);
+    if !trusted(owner) {
+        return Err(format!("owner {owner} is not SYSTEM or Administrators"));
+    }
+    for a in aces {
+        if a.ace_type == ACCESS_DENIED_ACE_TYPE || trusted(&a.sid) {
+            continue;
+        }
+        if a.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+            return Err(format!("unexpected ACE type {}", a.ace_type));
+        }
+        let owners = a.sid == owner_sid && a.flags & INHERIT_FLAGS == 0;
+        let allowed = if owners { REQUESTS_OWNER_MASK } else { 0 };
+        if a.mask & !allowed != 0 {
+            return Err(format!(
+                "{} holds {:#x} (flags {:#x})",
+                a.sid, a.mask, a.flags
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `S-1-<digits>(-<digits>)+`: safe to splice into an SDDL string or a
+/// registry key path.
+pub fn is_sid_string(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("S-1-") else {
+        return false;
+    };
+    s.len() <= 184
+        && rest
+            .split('-')
+            .all(|p| !p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// SDDL for `snapshots\`: [`STORE_DIR_SDDL`] plus the owner's inheritable
+/// read when the owner is known. Pass only [`is_sid_string`] SIDs.
+pub fn snapshots_dir_sddl(owner_sid: Option<&str>) -> String {
+    match owner_sid {
+        Some(sid) => format!("{STORE_DIR_SDDL}(A;OICI;FR;;;{sid})"),
+        None => STORE_DIR_SDDL.to_string(),
+    }
+}
+
+/// SDDL for `requests\`: [`STORE_DIR_SDDL`] plus the owner's
+/// non-inheritable add-file ([`REQUESTS_OWNER_MASK`]). Pass only
+/// [`is_sid_string`] SIDs.
+pub fn requests_dir_sddl(owner_sid: &str) -> String {
+    format!("{STORE_DIR_SDDL}(A;;{REQUESTS_OWNER_MASK:#x};;;{owner_sid})")
+}
+
+/// Refuse `requests\` unless it is a real directory whose owner and DACL
+/// pass [`check_requests_acl`] for `owner_sid`.
+pub fn verify_requests_dir(dir: &Path, owner_sid: &str) -> DrivecapResult<()> {
+    let (owner, aces) = dir_owner_and_dacl(dir)?;
+    check_requests_acl(&owner, &aces, owner_sid)
+        .map_err(|m| DrivecapError::Config(format!("store {}: {m}", dir.display())))
+}
+
 /// [`check_acl`] with [`STORE_POLICY`].
 pub fn check_store_acl(owner: &str, aces: &[AceInfo]) -> Result<(), String> {
     check_acl(owner, aces, &STORE_POLICY)
@@ -172,14 +244,50 @@ pub fn check_file_identity(attributes: u32, links: u32) -> Result<(), String> {
 }
 
 /// Create `dir` with [`STORE_DIR_SDDL`] if absent, then [`verify_store_dir`].
-/// Run as SYSTEM: an unelevated caller cannot set the SYSTEM owner.
+/// `%ProgramData%` is checked first ([`verify_parent_dir`]), so a refusal
+/// creates nothing. Run as SYSTEM: an unelevated caller cannot set the
+/// SYSTEM owner.
 pub fn ensure_store_dir(dir: &Path) -> DrivecapResult<()> {
+    create_verified(
+        dir,
+        STORE_DIR_SDDL,
+        &|d| d.parent().map_or(Ok(()), verify_parent_dir),
+        &verify_store_dir,
+    )
+}
+
+/// Create a store subdirectory (`snapshots\`, `requests\`) of an already
+/// verified store with `sddl` if absent, then run `check` on it.
+pub fn ensure_store_subdir(
+    dir: &Path,
+    sddl: &str,
+    check: &dyn Fn(&Path) -> DrivecapResult<()>,
+) -> DrivecapResult<()> {
+    create_verified(dir, sddl, &|_| Ok(()), check)
+}
+
+/// `parent_check(dir)`, then create `dir` with `sddl` unless it exists,
+/// then `check(dir)`.
+fn create_verified(
+    dir: &Path,
+    sddl: &str,
+    parent_check: &dyn Fn(&Path) -> DrivecapResult<()>,
+    check: &dyn Fn(&Path) -> DrivecapResult<()>,
+) -> DrivecapResult<()> {
+    parent_check(dir)?;
+    create_dir_with_sddl(dir, sddl)?;
+    check(dir)
+}
+
+/// `CreateDirectoryW(dir, sddl)`; an existing entry is left for the
+/// caller's check to judge.
+fn create_dir_with_sddl(dir: &Path, sddl: &str) -> DrivecapResult<()> {
     let mut psd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `psd` receives a LocalAlloc'd descriptor, freed below after
     // CreateDirectoryW has consumed it.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(STORE_DIR_SDDL),
+            &HSTRING::from(sddl),
             SDDL_REVISION_1,
             &mut psd,
             None,
@@ -199,7 +307,7 @@ pub fn ensure_store_dir(dir: &Path) -> DrivecapResult<()> {
     {
         return Err(e.into());
     }
-    verify_store_dir(dir)
+    Ok(())
 }
 
 /// Refuse `dir` unless its parent passes [`verify_parent_dir`] and `dir`
@@ -226,6 +334,14 @@ pub fn verify_parent_dir(dir: &Path) -> DrivecapResult<()> {
 }
 
 fn verify_dir(dir: &Path, policy: &AclPolicy) -> DrivecapResult<()> {
+    let (owner, aces) = dir_owner_and_dacl(dir)?;
+    check_acl(&owner, &aces, policy)
+        .map_err(|m| DrivecapError::Config(format!("store {}: {m}", dir.display())))
+}
+
+/// Owner and DACL of `dir`, opened without following a reparse point;
+/// refused when it is a junction or not a directory.
+fn dir_owner_and_dacl(dir: &Path) -> DrivecapResult<(String, Vec<AceInfo>)> {
     let refuse = |m: String| DrivecapError::Config(format!("store {}: {m}", dir.display()));
     let h = OwnedHandle::open(
         dir,
@@ -241,8 +357,7 @@ fn verify_dir(dir: &Path, policy: &AclPolicy) -> DrivecapResult<()> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
         return Err(refuse("is not a directory".into()));
     }
-    let (owner, aces) = owner_and_dacl(h.0)?;
-    check_acl(&owner, &aces, policy).map_err(refuse)
+    owner_and_dacl(h.0)
 }
 
 /// Open (creating if absent) a store file for appending without following
@@ -291,7 +406,14 @@ fn open_append(path: &Path, max_bytes: u64, policy: Option<&AclPolicy>) -> Drive
 /// around (the caller then runs without a log).
 pub fn open_helper_log() -> DrivecapResult<File> {
     ensure_store_dir(&crate::paths::program_data_dir())?;
-    open_store_append(&crate::paths::helper_log_path(), crate::log::MAX_LOG_BYTES)
+    open_store_append(&crate::paths::helper_log(), crate::log::MAX_LOG_BYTES)
+}
+
+/// Debug builds only (`helper --once --store-root`): [`open_store_append`]
+/// without the owner and DACL check, for a developer folder.
+#[cfg(debug_assertions)]
+pub fn open_dev_append(path: &Path) -> DrivecapResult<File> {
+    open_append(path, crate::log::MAX_LOG_BYTES, None)
 }
 
 /// `S-1-…` string for a SID.
@@ -584,6 +706,83 @@ mod tests {
             err.contains("is not SYSTEM or Administrators"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn requests_dir_allows_only_the_owners_add_file() {
+        let ok = [
+            ace(0, 0x3, FA, SID_SYSTEM),
+            ace(0, 0x3, FA, SID_ADMINS),
+            ace(0, 0, REQUESTS_OWNER_MASK, USER),
+        ];
+        assert_eq!(check_requests_acl(SID_SYSTEM, &ok, USER), Ok(()));
+        let bad_owner_aces = [
+            ace(0, 0, REQUESTS_OWNER_MASK | 0x1, USER), // list directory
+            ace(0, 0, REQUESTS_OWNER_MASK | 0x40, USER), // delete child
+            ace(0, 0x3, REQUESTS_OWNER_MASK, USER),     // inheritable
+            ace(0, INHERIT_ONLY_ACE | 0x1, 0x2, USER),  // write on children
+            ace(0, 0, 0x1, "S-1-5-11"),                 // anyone else, even read
+            ace(0, 0, REQUESTS_OWNER_MASK, "S-1-5-21-9-9-9-1002"),
+            ace(5, 0, 0x1, ""),
+        ];
+        for bad in bad_owner_aces {
+            let aces = [ace(0, 0x3, FA, SID_SYSTEM), bad.clone()];
+            assert!(
+                check_requests_acl(SID_SYSTEM, &aces, USER).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(check_requests_acl(USER, &ok, USER).is_err(), "user-owned");
+    }
+
+    #[test]
+    fn only_sid_strings_pass_the_sid_check() {
+        for ok in ["S-1-5-18", USER, "S-1-12-1-1234567890-1-2-3"] {
+            assert!(is_sid_string(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "S-1-",
+            "S-1-5-",
+            "s-1-5-18",
+            "S-1-5-18)(A;;FA;;;WD",
+            r"S-1-5\..",
+            "S-1-5-99999999999",
+        ] {
+            assert!(!is_sid_string(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn subdir_sddls_carry_the_owner_rights() {
+        assert_eq!(
+            snapshots_dir_sddl(Some(USER)),
+            format!("{STORE_DIR_SDDL}(A;OICI;FR;;;{USER})")
+        );
+        assert_eq!(snapshots_dir_sddl(None), STORE_DIR_SDDL);
+        assert_eq!(
+            requests_dir_sddl(USER),
+            format!("{STORE_DIR_SDDL}(A;;0x100002;;;{USER})")
+        );
+    }
+
+    #[test]
+    fn refused_parent_leaves_the_disk_unchanged() {
+        // R2-a: the parent check runs before CreateDirectoryW, so a refusal
+        // (here: a user-owned parent) creates nothing.
+        let parent = tempfile::tempdir().unwrap();
+        let store = parent.path().join("Drivecap");
+        assert!(ensure_store_dir(&store).is_err());
+        assert!(!store.exists(), "store dir was created before the refusal");
+        // The same mechanics with an SDDL a user may set: a failing parent
+        // check creates nothing, a passing one creates the directory.
+        let refuse = |_: &Path| Err(DrivecapError::Config("parent refused".into()));
+        let accept = |_: &Path| Ok(());
+        let user_sddl = "D:P(A;OICI;FA;;;OW)";
+        assert!(create_verified(&store, user_sddl, &refuse, &accept).is_err());
+        assert!(!store.exists(), "created before the parent check");
+        create_verified(&store, user_sddl, &accept, &accept).unwrap();
+        assert!(store.is_dir());
     }
 
     #[test]
