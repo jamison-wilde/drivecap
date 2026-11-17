@@ -42,8 +42,6 @@ const NONRES_HEADER_LEN: usize = 64;
 /// End of the fixed record header fields; the update-sequence array starts
 /// at or after it (0x2A on NTFS 3.0, 0x30 on 3.1).
 const USA_MIN_OFFSET: usize = 0x28;
-/// A non-resident header that carries `total_allocated` is 72 bytes long.
-const NONRES_HEADER_WITH_TOTAL: usize = 72;
 
 /// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
 const FILETIME_UNIX_OFFSET_S: i64 = 11_644_473_600;
@@ -150,9 +148,9 @@ pub struct FileName {
 /// Sizes of a record's unnamed `$DATA` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataSize {
-    /// Bytes allocated on disk: `allocated_length`, or `total_allocated` for
-    /// a sparse or compressed stream; 0 for a resident stream (it lives in
-    /// the record itself).
+    /// Bytes on disk of the VCN-0 fragment: its runlist's non-sparse
+    /// clusters × cluster size (later fragments are in `other_allocated`);
+    /// 0 for a resident stream (it lives in the record itself).
     pub allocated: u64,
     /// Logical file size. A sparse stream's `real` can far exceed
     /// `allocated` (and the volume).
@@ -219,9 +217,9 @@ pub struct FileRecord {
     /// Unnamed `$DATA` sizes, when this record holds the stream's first
     /// (VCN 0) fragment. Named streams are counted in `other_allocated`.
     pub data: Option<DataSize>,
-    /// Allocated bytes of every other non-resident attribute in this record
-    /// (VCN-0 fragments only, `total_allocated` when sparse or compressed),
-    /// summed saturating: named `$DATA` streams such as `WofCompressedData`,
+    /// Bytes on disk of every other non-resident attribute fragment in this
+    /// record (each fragment's runlist: non-sparse clusters × cluster size,
+    /// later fragments of the unnamed stream included), summed saturating: named `$DATA` streams such as `WofCompressedData`,
     /// `$INDEX_ALLOCATION`, `$BITMAP`, `$EA`, `$LOGGED_UTILITY_STREAM`, a
     /// non-resident `$ATTRIBUTE_LIST`. A record's on-disk footprint is
     /// `data.allocated + other_allocated`.
@@ -439,40 +437,32 @@ fn nonresident_header_end(attr: &[u8]) -> Result<usize, MftError> {
     Ok(name_off)
 }
 
-/// Sizes from a non-resident attribute's header; `None` for a fragment
-/// that does not start at VCN 0 (its size fields are not meaningful).
+/// Sizes of one non-resident attribute fragment.
 ///
-/// A sparse or compressed stream's `total_allocated` is read only when
-/// the header (up to the name, or the runlist when unnamed) is at least
-/// 72 bytes long; a shorter header falls back to `allocated_length` rather
-/// than reading the name or runlist as a size. Without that field the
-/// allocation is taken from the runlist instead: the clusters of its
-/// non-sparse runs × `bytes_per_cluster` (`allocated_length` of a sparse
-/// stream is its whole extent: `$BadClus:$Bad` spans the volume).
-fn nonresident_sizes(attr: &[u8], bytes_per_cluster: u32) -> Result<Option<DataSize>, MftError> {
-    if u64_at(attr, 16)? != 0 {
-        return Ok(None);
-    }
+/// `allocated` is this fragment's own runlist: the clusters of its
+/// non-sparse runs × `bytes_per_cluster`. Each fragment (VCN 0 or later,
+/// in the base or an extension record) owns distinct runs, so summing
+/// fragments counts every cluster once. The header's `allocated_length`
+/// and `total_allocated` are not used: `$BadClus:$Bad` carries the whole
+/// volume as `allocated_length` with no sparse flag, and one sparse run.
+/// `real` comes from the header of the VCN-0 fragment (0 for later ones).
+/// A runlist that does not decode is an error (the record is unparsed).
+fn nonresident_sizes(attr: &[u8], bytes_per_cluster: u32) -> Result<DataSize, MftError> {
     let flags = u16_at(attr, 12)?;
-    let sparse = flags & ATTR_FLAG_SPARSE != 0;
-    let compressed = flags & ATTR_FLAG_COMPRESSION_MASK != 0;
-    let header_end = nonresident_header_end(attr)?;
-    let mut allocated = u64_at(attr, 40)?;
-    let real = u64_at(attr, 48)?;
-    if sparse || compressed {
-        allocated = if header_end >= NONRES_HEADER_WITH_TOTAL {
-            u64_at(attr, 64)?
-        } else {
-            runlist_allocated(attr, bytes_per_cluster)?
-        };
-    }
-    Ok(Some(DataSize {
-        allocated,
+    // Validates the header / name layout before the runlist is read.
+    nonresident_header_end(attr)?;
+    let real = if u64_at(attr, 16)? == 0 {
+        u64_at(attr, 48)?
+    } else {
+        0
+    };
+    Ok(DataSize {
+        allocated: runlist_allocated(attr, bytes_per_cluster)?,
         real,
         resident: false,
-        sparse,
-        compressed,
-    }))
+        sparse: flags & ATTR_FLAG_SPARSE != 0,
+        compressed: flags & ATTR_FLAG_COMPRESSION_MASK != 0,
+    })
 }
 
 /// Bytes on disk of this fragment's runlist: non-sparse clusters ×
@@ -489,12 +479,8 @@ fn runlist_allocated(attr: &[u8], bytes_per_cluster: u32) -> Result<u64, MftErro
         }))
 }
 
-/// Sizes from an unnamed `$DATA` attribute (see [`nonresident_sizes`] for
-/// the non-resident case).
-fn parse_data(attr: &[u8], bytes_per_cluster: u32) -> Result<Option<DataSize>, MftError> {
-    if is_nonresident(attr)? {
-        return nonresident_sizes(attr, bytes_per_cluster);
-    }
+/// Sizes of a resident unnamed `$DATA` attribute (no clusters).
+fn resident_data(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     let real = u32_at(attr, 16)?;
     resident_value(attr)?;
     Ok(Some(DataSize {
@@ -539,11 +525,15 @@ pub fn parse_record(
     let header = walk_record(buf, geo, |_, attr| {
         let ty = u32_at(attr, 0)?;
         let unnamed_data = ty == ATTR_DATA && !is_named(attr)?;
-        if !unnamed_data
-            && is_nonresident(attr)?
-            && let Some(sizes) = nonresident_sizes(attr, geo.bytes_per_cluster)?
-        {
-            other_allocated = other_allocated.saturating_add(sizes.allocated);
+        if is_nonresident(attr)? {
+            let sizes = nonresident_sizes(attr, geo.bytes_per_cluster)?;
+            // The unnamed stream's VCN-0 fragment is the file's `data`;
+            // every other fragment adds its own runs.
+            if unnamed_data && data.is_none() && u64_at(attr, 16)? == 0 {
+                data = Some(sizes);
+            } else {
+                other_allocated = other_allocated.saturating_add(sizes.allocated);
+            }
         }
         match ty {
             ATTR_STANDARD_INFORMATION if !is_nonresident(attr)? => {
@@ -555,8 +545,8 @@ pub fn parse_record(
             ATTR_FILE_NAME if !is_nonresident(attr)? => {
                 names.push(parse_file_name(resident_value(attr)?)?);
             }
-            ATTR_DATA if unnamed_data && data.is_none() => {
-                data = parse_data(attr, geo.bytes_per_cluster)?
+            ATTR_DATA if unnamed_data && data.is_none() && !is_nonresident(attr)? => {
+                data = resident_data(attr)?
             }
             _ => {}
         }
@@ -826,11 +816,13 @@ mod tests {
             real: 1 << 40,
             flags: 0x8000,
             total_allocated: Some(4096),
+            // 1 real cluster, then a 2^20-cluster hole.
+            runlist: &[0x11, 0x01, 0x10, 0x03, 0x00, 0x00, 0x10],
             ..NonResident::default()
         }));
         let s = sparse.data.expect("data");
         assert!(s.sparse && !s.compressed);
-        assert_eq!(s.allocated, 4096, "sparse uses total_allocated");
+        assert_eq!(s.allocated, 4096, "sparse counts its real runs");
         assert_eq!(s.real, 1 << 40);
 
         let compressed = parse(&RecordBuilder::file().nonresident_data(NonResident {
@@ -838,6 +830,8 @@ mod tests {
             real: 60000,
             flags: 0x0001,
             total_allocated: Some(12288),
+            // 3 real clusters, 13-cluster hole.
+            runlist: &[0x11, 0x03, 0x10, 0x01, 0x0D],
             ..NonResident::default()
         }));
         let c = compressed.data.expect("data");
@@ -858,9 +852,8 @@ mod tests {
         );
         assert_eq!(r.data, None, "data is the unnamed stream only");
         assert_eq!(
-            r.other_allocated,
-            1 << 40,
-            "named streams count in other_allocated"
+            r.other_allocated, 8192,
+            "named streams count in other_allocated (their runlist)"
         );
     }
 
@@ -873,12 +866,14 @@ mod tests {
                     real: 1 << 20,
                     flags: 0x8000,
                     total_allocated: Some(0),
+                    runlist: &[0x02, 0x00, 0x01],
                     ..NonResident::default()
                 })
                 .nonresident_data(NonResident {
                     name: "WofCompressedData",
                     allocated: 40_960,
                     real: 38_000,
+                    runlist: &[0x11, 0x0A, 0x20],
                     ..NonResident::default()
                 }),
         );
@@ -976,13 +971,82 @@ mod tests {
     }
 
     #[test]
-    fn other_allocated_skips_continuation_fragments() {
+    fn other_allocated_counts_continuation_fragments_by_their_runs() {
+        // Each fragment owns distinct runs: a later fragment's 2 clusters
+        // are its own, counted once.
         let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
             name: "s",
             start_vcn: 100,
             ..NonResident::default()
         }));
+        assert_eq!(r.other_allocated, 8192);
+    }
+
+    #[test]
+    fn bad_clus_without_sparse_flag_counts_only_allocated_runs() {
+        // The real `$BadClus:$Bad`: attribute flags 0, allocated_length the
+        // whole volume, one sparse run.
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            name: "$Bad",
+            allocated: 549 << 30,
+            real: 549 << 30,
+            flags: 0,
+            runlist: &[0x03, 0x00, 0x00, 0x89],
+            ..NonResident::default()
+        }));
         assert_eq!(r.other_allocated, 0);
+    }
+
+    #[test]
+    fn data_split_across_base_and_extension_sums_each_fragment_once() {
+        // Header claims 10 clusters; the base holds VCN 0-1 (2 clusters),
+        // the extension VCN 2-4 (3 clusters).
+        let base = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            allocated: 10 * 4096,
+            real: 5 * 4096,
+            runlist: &[0x11, 0x02, 0x10],
+            ..NonResident::default()
+        }));
+        let ext = parse(
+            &RecordBuilder::file()
+                .extension_of(40, 1)
+                .nonresident_data(NonResident {
+                    start_vcn: 2,
+                    allocated: 10 * 4096,
+                    runlist: &[0x11, 0x03, 0x30],
+                    ..NonResident::default()
+                }),
+        );
+        let d = base.data.expect("base data");
+        assert_eq!((d.allocated, d.real), (8192, 5 * 4096));
+        assert_eq!(ext.other_allocated, 12_288);
+        let mut b = crate::tree::TreeBuilder::new(r"C:\");
+        let mut base = base;
+        base.names = vec![FileName {
+            parent_ref: 5,
+            name: "f".into(),
+            namespace: Namespace::Win32,
+        }];
+        b.add(base);
+        b.add(ext);
+        let t = b.finish(&crate::tree::BuildOpts::default());
+        assert_eq!(t.total_allocated, 20_480);
+    }
+
+    #[test]
+    fn compressed_stream_counts_only_real_runs() {
+        // 4 real clusters then a 12-cluster hole (one compression unit);
+        // total_allocated is not trusted over the runlist.
+        let r = parse(&RecordBuilder::file().nonresident_data(NonResident {
+            allocated: 16 * 4096,
+            flags: 0x0001,
+            total_allocated: Some(99 << 20),
+            runlist: &[0x11, 0x04, 0x10, 0x01, 0x0C],
+            ..NonResident::default()
+        }));
+        let d = r.data.expect("data");
+        assert!(d.compressed);
+        assert_eq!(d.allocated, 4 * 4096);
     }
 
     #[test]
@@ -991,6 +1055,7 @@ mod tests {
             allocated: 65536,
             flags: 0x0002,
             total_allocated: Some(4096),
+            runlist: &[0x11, 0x01, 0x10, 0x01, 0x0F],
             ..NonResident::default()
         }));
         let d = r.data.expect("data");

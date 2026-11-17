@@ -15,6 +15,10 @@
 //! snapshot per volume per run, none within [`MIN_SNAPSHOT_INTERVAL_SECS`]
 //! of the volume's last one, at most [`MAX_REQUESTS_PER_RUN`] request
 //! files read per run.
+//!
+//! Cost, measured 2026-11-17 (optimised build): C: (550 GB, 3.72 M MFT
+//! slots) in 6.5 s at a 168.6 MB peak working set; `C:dev` in 2.6 s at
+//! 66 MB. The ceiling accepted for C: is 250 MB.
 
 use std::time::Instant;
 

@@ -5,6 +5,11 @@
 //! number, with every name appended to one UTF-8 arena. Peak memory is
 //! then about 24 bytes plus the name per record, instead of a hash map
 //! entry and a heap string each.
+//!
+//! Measured 2026-11-17 on a 550 GB system drive (3.72 M MFT slots), with
+//! the helper's 1 MiB file-name floor: the whole helper peaked at a
+//! 168.6 MB working set, about 89 MB of it this slot array. Accepted
+//! against a 250 MB ceiling (the original target was 150 MB).
 
 /// Highest MFT index stored (2^28 records is a 256 GiB MFT): a record
 /// beyond it is not placed, and its bytes count as unresolved.

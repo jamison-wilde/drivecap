@@ -60,10 +60,18 @@ fn on_disk(b: RecordBuilder, index: u64) -> (u64, Vec<u8>) {
     (index, b.build_on_disk())
 }
 
+/// A non-resident stream of `allocated` bytes: 1 or 2 MiB, as one run of
+/// 4 KiB clusters (allocation comes from the runlist).
 fn data(allocated: u64) -> NonResident<'static> {
+    let runlist: &'static [u8] = match allocated {
+        0x10_0000 => &[0x12, 0x00, 0x01, 0x10], // 0x100 clusters at lcn 0x10
+        0x20_0000 => &[0x12, 0x00, 0x02, 0x20], // 0x200 clusters
+        _ => panic!("unsupported size {allocated}"),
+    };
     NonResident {
         allocated,
         real: allocated,
+        runlist,
         ..NonResident::default()
     }
 }
