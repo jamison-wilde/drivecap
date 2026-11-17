@@ -23,10 +23,12 @@ mod changes;
 mod data;
 mod explorer;
 mod format;
+mod map;
 mod session;
 mod sys;
 mod tags;
 mod theme;
+mod treemap;
 mod ui;
 mod viewmodel;
 
@@ -60,9 +62,25 @@ struct Args {
     #[cfg(feature = "dev")]
     #[arg(long)]
     store_root: Option<PathBuf>,
+    /// Developer builds only: open on this tab (changes, map, files), for
+    /// screenshots.
+    #[cfg(feature = "dev")]
+    #[arg(long)]
+    tab: Option<String>,
 }
 
 impl Args {
+    /// The tab to open on.
+    fn tab(&self) -> app::Tab {
+        #[cfg(feature = "dev")]
+        match self.tab.as_deref() {
+            Some("map") => return app::Tab::Map,
+            Some("files") => return app::Tab::Files,
+            _ => {}
+        }
+        app::Tab::Changes
+    }
+
     /// The store to read, and whether it is a developer's own.
     fn store_root(&self) -> (PathBuf, bool) {
         #[cfg(feature = "dev")]
@@ -135,6 +153,7 @@ fn main() {
     let (root, dev_store) = args.store_root();
     let from_warning = args.from_warning;
     let first = args.volume.clone();
+    let tab = args.tab();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Where did the space go? \u{2014} Drivecap")
@@ -172,7 +191,7 @@ fn main() {
             if let Err(e) = spawned {
                 log::error!("investigate: cannot start the worker: {e}");
             }
-            let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some());
+            let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some(), tab);
             // Open the asked-for volume, or the first supported one once
             // the list arrives (the worker handles an unknown id).
             let volume = first.unwrap_or_default();

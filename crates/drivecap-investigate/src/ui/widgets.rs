@@ -79,3 +79,27 @@ pub fn path_label(ui: &mut Ui, path: &str, width: f32) -> Response {
 fn shown_differs(path: &str, max: usize) -> bool {
     path.chars().count() > max
 }
+
+/// A painted disclosure triangle (▸ closed, ▾ open; drawn, as the
+/// window's fonts lack the glyphs). Clicking it toggles.
+pub fn disclosure(ui: &mut Ui, open: bool, colour: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+    let c = rect.center();
+    let s = 4.0;
+    let pts = if open {
+        vec![
+            c + Vec2::new(-s, -s / 2.0),
+            c + Vec2::new(s, -s / 2.0),
+            c + Vec2::new(0.0, s),
+        ]
+    } else {
+        vec![
+            c + Vec2::new(-s / 2.0, -s),
+            c + Vec2::new(s, 0.0),
+            c + Vec2::new(-s / 2.0, s),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, colour, Stroke::NONE));
+    resp
+}

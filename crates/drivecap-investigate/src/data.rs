@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 
-use drivecap_snap::classify::classify_tree;
+use drivecap_snap::classify::{TreeTags, classify_tree};
 use drivecap_snap::compare::{Changes, CompareTo, compare, pick_baseline, series_many};
 use drivecap_snap::snapshot::{SnapError, SnapMeta, Snapshot};
 use drivecap_snap::store::SnapStore;
 
 use crate::changes::{self, COMPARE_CHOICES, Row, Segment};
+use crate::map;
 use crate::viewmodel::Note;
 
 /// Sparkline length in days.
@@ -40,6 +41,14 @@ pub struct ViewData {
     pub comparisons: Vec<Comparison>,
     /// `(taken_unix, bytes)` per folder key (root-relative, lowercase).
     pub series: HashMap<String, Vec<(i64, u64)>>,
+    /// The shown tree's folder tags.
+    pub tags: TreeTags,
+    /// Each folder's full path, by id.
+    pub paths: Vec<String>,
+    /// Each folder's series key, by id.
+    pub keys: Vec<String>,
+    /// Each folder's kept subfolders, largest first ([`map::children`]).
+    pub kids: Vec<Vec<u32>>,
     /// Free bytes now (`None`: the query failed).
     pub live_free: Option<u64>,
     /// The honest label for this snapshot, if any.
@@ -98,17 +107,18 @@ pub fn load_view(
             changes: c,
         });
     }
-    let keys: Vec<String> = snap
-        .tree
-        .paths()
-        .iter()
-        .map(|p| relative_key(&snap.mount, p))
-        .collect();
+    let paths = snap.tree.paths();
+    let keys: Vec<String> = paths.iter().map(|p| relative_key(&snap.mount, p)).collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let series = series_many(store, &meta.volume_id, &key_refs, SERIES_DAYS);
+    let kids = map::children(&snap.tree);
     Ok(ViewData {
         meta: meta.clone(),
         snap,
+        tags,
+        paths,
+        keys,
+        kids,
         comparisons,
         series,
         live_free,

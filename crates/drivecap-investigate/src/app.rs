@@ -44,6 +44,7 @@ pub struct App {
     helper_problem: Option<String>,
     compare_to: CompareTo,
     tab: Tab,
+    map: ui::map::MapState,
     theme: Theme,
     theme_checked: Instant,
 }
@@ -55,6 +56,7 @@ impl App {
         cmds: Sender<Cmd>,
         msgs: Receiver<Msg>,
         from_warning: bool,
+        tab: Tab,
     ) -> Self {
         let theme = Theme::current();
         cc.egui_ctx.set_visuals(theme.visuals());
@@ -73,7 +75,8 @@ impl App {
             } else {
                 CompareTo::Yesterday
             },
-            tab: Tab::Changes,
+            tab,
+            map: ui::map::MapState::new(),
             theme,
             theme_checked: Instant::now(),
         }
@@ -98,6 +101,7 @@ impl App {
                 Msg::Helper(p) => self.helper_problem = p,
                 Msg::Screen(s) => self.on_screen(s),
                 Msg::Loaded(d) => {
+                    self.map = ui::map::MapState::new();
                     self.data = Some(d);
                     self.screen = Screen::Ready;
                     self.refreshing = false;
@@ -306,7 +310,8 @@ impl eframe::App for App {
                     Tab::Changes => {
                         ui::changes::show(ui, &self.theme, d, &mut self.compare_to, now)
                     }
-                    Tab::Map | Tab::Files => {
+                    Tab::Map => ui::map::show(ui, &self.theme, d, &mut self.map),
+                    Tab::Files => {
                         ui.with_layout(Layout::top_down(Align::Center), |ui| {
                             ui.label(RichText::new("coming next").color(self.theme.muted));
                         });
