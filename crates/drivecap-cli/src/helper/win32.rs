@@ -315,21 +315,39 @@ impl RequestQueue for Win32RequestQueue {
             log::warn!("helper: {ignored} entries in requests are not request files; left alone");
         }
         names.sort();
-        if names.len() > MAX_REQUESTS_PER_RUN {
-            log::warn!(
-                "helper: {} requests pending; reading the oldest {MAX_REQUESTS_PER_RUN}",
-                names.len()
-            );
-            names.truncate(MAX_REQUESTS_PER_RUN);
-        }
-        names
-            .into_iter()
-            .map(|(_, n)| {
-                let body = take_request(&self.dir.join(&n));
-                (n, body)
-            })
-            .collect()
+        take_in_order(names, &mut |n: &str| take_request(&self.dir.join(n)))
     }
+}
+
+/// Request files tried per run, taken or not: a file that cannot be taken
+/// (a link left in place, a file held open) is skipped, never waited on,
+/// and the newer ones behind it are still read (review M-2).
+const MAX_REQUEST_ATTEMPTS: usize = 1024;
+
+/// Try `names` (sorted oldest first) with `take` until
+/// [`MAX_REQUESTS_PER_RUN`] are taken or [`MAX_REQUEST_ATTEMPTS`] tried.
+fn take_in_order(
+    names: Vec<(u64, String)>,
+    take: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Vec<(String, Result<String, String>)> {
+    let pending = names.len();
+    let mut out = Vec::new();
+    let mut taken = 0usize;
+    for (_, n) in names.into_iter().take(MAX_REQUEST_ATTEMPTS) {
+        if taken == MAX_REQUESTS_PER_RUN {
+            break;
+        }
+        let body = take(&n);
+        taken += usize::from(body.is_ok());
+        out.push((n, body));
+    }
+    if out.len() < pending {
+        log::warn!(
+            "helper: {pending} requests pending; tried {} this run",
+            out.len()
+        );
+    }
+    out
 }
 
 /// `attempts.json` in the verified store root: `{volume id: Unix
@@ -576,6 +594,43 @@ mod tests {
         assert_eq!(guard(Exclusive::Running).unwrap_err(), 0);
         let name = format!(r"Local\Drivecap-Test-{}-guard", std::process::id());
         assert!(guard(single_instance::acquire_strict(&name)).is_ok());
+    }
+
+    #[test]
+    fn stuck_request_files_do_not_starve_newer_ones() {
+        // 300 oldest entries that can never be taken (links left in
+        // place, files held open), then 5 real requests.
+        let names: Vec<(u64, String)> = (0..305).map(|i| (i, format!("{i}.json"))).collect();
+        let taken = take_in_order(names, &mut |n: &str| {
+            let i: u64 = n.trim_end_matches(".json").parse().unwrap();
+            if i < 300 {
+                Err("left in place".into())
+            } else {
+                Ok(n.to_string())
+            }
+        });
+        let ok: Vec<&str> = taken
+            .iter()
+            .filter(|(_, b)| b.is_ok())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(
+            ok,
+            vec!["300.json", "301.json", "302.json", "303.json", "304.json"]
+        );
+        // Attempts are capped, successes too.
+        let many: Vec<(u64, String)> = (0..5000).map(|i| (i, format!("{i}.json"))).collect();
+        let mut tries = 0;
+        let taken = take_in_order(many.clone(), &mut |_| {
+            tries += 1;
+            Err("stuck".into())
+        });
+        assert_eq!(
+            (tries, taken.len()),
+            (MAX_REQUEST_ATTEMPTS, MAX_REQUEST_ATTEMPTS)
+        );
+        let taken = take_in_order(many, &mut |n: &str| Ok(n.to_string()));
+        assert_eq!(taken.len(), MAX_REQUESTS_PER_RUN);
     }
 
     #[test]
