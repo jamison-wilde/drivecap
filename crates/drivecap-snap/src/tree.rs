@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::mft::FileRecord;
 use crate::privacy::{is_other_user_profile_under, is_other_user_recycle_bin};
 
+mod nodes;
+use nodes::{Node, NodeStore};
+
 /// MFT index of the volume's root directory.
 pub const ROOT_REF: u64 = 5;
 /// First MFT index that is not a reserved NTFS metafile slot.
@@ -262,16 +265,6 @@ impl VolumeTree {
     }
 }
 
-/// What a base record contributes, trimmed to what aggregation needs.
-struct Node {
-    seq: u16,
-    is_dir: bool,
-    /// Parent and name from the first (Win32-preferred) `$FILE_NAME`.
-    link: Option<(u64, String)>,
-    footprint: u64,
-    modified_unix: Option<i64>,
-}
-
 /// An extension record, merged into its base in [`TreeBuilder::finish`].
 struct Ext {
     base: u64,
@@ -309,8 +302,10 @@ fn footprint(rec: &FileRecord) -> u64 {
 /// Collects one volume's records; see the module docs.
 pub struct TreeBuilder {
     label: String,
-    nodes: HashMap<u64, Node>,
+    nodes: NodeStore,
     exts: Vec<Ext>,
+    /// Bytes of records whose index is beyond [`nodes::MAX_REF`].
+    dropped: u64,
 }
 
 impl TreeBuilder {
@@ -323,9 +318,16 @@ impl TreeBuilder {
         }
         TreeBuilder {
             label,
-            nodes: HashMap::new(),
+            nodes: NodeStore::default(),
             exts: Vec::new(),
+            dropped: 0,
         }
+    }
+
+    /// Reserve room for `records` MFT slots up front (the reader knows the
+    /// MFT length), so growing never holds two copies of the store at once.
+    pub fn reserve(&mut self, records: usize) {
+        self.nodes.reserve(records);
     }
 
     /// Add one parsed record (base or extension, in any order). A record
@@ -342,22 +344,19 @@ impl TreeBuilder {
             });
             return;
         }
-        self.nodes.insert(
-            rec.ref_no,
-            Node {
-                seq: rec.seq,
-                is_dir: rec.is_dir,
-                link,
-                footprint: fp,
-                modified_unix: rec.modified_unix,
-            },
-        );
+        let link = link.as_ref().map(|(p, n)| (*p, n.as_str()));
+        if !self
+            .nodes
+            .insert(rec.ref_no, rec.seq, rec.is_dir, link, fp, rec.modified_unix)
+        {
+            self.dropped = self.dropped.saturating_add(fp);
+        }
     }
 
     /// Resolve, aggregate and prune.
     pub fn finish(mut self, opts: &BuildOpts) -> VolumeTree {
         let mut acc = Accounts {
-            unresolved: self.merge_extensions(),
+            unresolved: self.merge_extensions().saturating_add(self.dropped),
             ..Accounts::default()
         };
         let infos = self.classify_dirs(opts);
@@ -385,14 +384,19 @@ impl TreeBuilder {
     fn merge_extensions(&mut self) -> u64 {
         let mut lost: u64 = 0;
         for e in std::mem::take(&mut self.exts) {
-            match self.nodes.get_mut(&e.base) {
+            match self.nodes.get_mut(e.base) {
                 Some(n) if n.seq == e.base_seq => {
                     n.footprint = n.footprint.saturating_add(e.footprint);
-                    if n.link.is_none() {
-                        n.link = e.link;
-                    }
                 }
-                _ => lost = lost.saturating_add(e.footprint),
+                _ => {
+                    lost = lost.saturating_add(e.footprint);
+                    continue;
+                }
+            }
+            if self.nodes.link(e.base).is_none()
+                && let Some((p, name)) = &e.link
+            {
+                self.nodes.set_link(e.base, (*p, name));
             }
         }
         lost
@@ -411,8 +415,8 @@ impl TreeBuilder {
         );
         let mut chain = Vec::new();
         let mut in_chain = HashSet::new();
-        for (&start, node) in &self.nodes {
-            if !node.is_dir || infos.contains_key(&start) {
+        for (start, node) in self.nodes.iter() {
+            if !node.is_dir() || infos.contains_key(&start) {
                 continue;
             }
             chain.clear();
@@ -427,11 +431,11 @@ impl TreeBuilder {
                 if !in_chain.insert(cur) {
                     break UNRESOLVED;
                 }
-                match self.nodes.get(&cur) {
-                    Some(n) if n.is_dir => match &n.link {
+                match self.nodes.get(cur) {
+                    Some(n) if n.is_dir() => match self.nodes.node_link(n) {
                         Some((p, _)) => {
                             chain.push(cur);
-                            cur = *p;
+                            cur = p;
                         }
                         None => {
                             chain.push(cur);
@@ -452,9 +456,8 @@ impl TreeBuilder {
     /// A directory's class from its parent's.
     fn child_info(&self, r: u64, parent: DirInfo, opts: &BuildOpts) -> DirInfo {
         let depth = parent.depth + 1;
-        let (parent_ref, name) = match self.nodes.get(&r).and_then(|n| n.link.as_ref()) {
-            Some((p, n)) => (*p, n.as_str()),
-            None => return UNRESOLVED,
+        let Some((parent_ref, name)) = self.nodes.link(r) else {
+            return UNRESOLVED;
         };
         let class = match parent.class {
             Class::Normal if r < FIRST_USER_REF => Class::Metadata,
@@ -470,8 +473,7 @@ impl TreeBuilder {
     /// volume root).
     fn is_recycle_bin(&self, r: u64) -> bool {
         self.nodes
-            .get(&r)
-            .and_then(|n| n.link.as_ref())
+            .link(r)
             .is_some_and(|(_, n)| n.eq_ignore_ascii_case("$recycle.bin"))
     }
 
@@ -486,8 +488,7 @@ impl TreeBuilder {
         depth: u32,
         opts: &BuildOpts,
     ) -> bool {
-        let Some((_, parent_name)) = self.nodes.get(&parent_ref).and_then(|n| n.link.as_ref())
-        else {
+        let Some((_, parent_name)) = self.nodes.link(parent_ref) else {
             return false;
         };
         if depth == 2 && self.is_recycle_bin(parent_ref) {
@@ -506,14 +507,14 @@ impl TreeBuilder {
     /// in the root-level `$Recycle.Bin` is never the owner's bin, so it is
     /// other users' (fail closed).
     fn file_class(&self, node: &Node, infos: &HashMap<u64, DirInfo>) -> (Class, Option<u64>) {
-        let Some((p, _)) = &node.link else {
+        let Some((p, _)) = self.nodes.node_link(node) else {
             return (Class::Unresolved, None);
         };
-        match infos.get(p) {
-            Some(i) if i.class == Class::Normal && i.depth == 1 && self.is_recycle_bin(*p) => {
-                (Class::OtherUser, Some(*p))
+        match infos.get(&p) {
+            Some(i) if i.class == Class::Normal && i.depth == 1 && self.is_recycle_bin(p) => {
+                (Class::OtherUser, Some(p))
             }
-            Some(i) => (i.class, Some(*p)),
+            Some(i) => (i.class, Some(p)),
             None => (Class::Unresolved, None),
         }
     }
@@ -523,10 +524,10 @@ impl TreeBuilder {
     /// parent).
     fn sum_records(&self, infos: &HashMap<u64, DirInfo>, acc: &mut Accounts) -> HashMap<u64, Sum> {
         let mut sums: HashMap<u64, Sum> = HashMap::new();
-        for (&r, node) in &self.nodes {
+        for (r, node) in self.nodes.iter() {
             let (class, into, is_file) = if r < FIRST_USER_REF {
                 (Class::Metadata, None, false)
-            } else if node.is_dir {
+            } else if node.is_dir() {
                 let class = infos.get(&r).map_or(Class::Unresolved, |i| i.class);
                 (class, Some(r), false)
             } else {
@@ -558,11 +559,11 @@ impl TreeBuilder {
             .collect();
         order.sort_unstable_by(|a, b| b.cmp(a));
         for (_, r) in order {
-            let Some((p, _)) = self.nodes.get(&r).and_then(|n| n.link.as_ref()) else {
+            let Some((p, _)) = self.nodes.link(r) else {
                 continue;
             };
             let s = sums.get(&r).copied().unwrap_or_default();
-            let ps = sums.entry(*p).or_default();
+            let ps = sums.entry(p).or_default();
             ps.allocated = ps.allocated.saturating_add(s.allocated);
             ps.files += s.files;
         }
@@ -573,14 +574,16 @@ impl TreeBuilder {
         let mut ids: HashMap<u64, u32> = HashMap::with_capacity(kept.len());
         // Child facts per parent: (.git file, .git dir, project marker).
         let mut facts: HashMap<u64, (bool, bool, bool)> = HashMap::new();
-        for n in self.nodes.values() {
-            let Some((p, name)) = &n.link else { continue };
+        for (_, n) in self.nodes.iter() {
+            let Some((p, name)) = self.nodes.node_link(n) else {
+                continue;
+            };
             let git = name.eq_ignore_ascii_case(".git");
-            let marker = !n.is_dir && is_project_marker(name);
+            let marker = !n.is_dir() && is_project_marker(name);
             if git || marker {
-                let g = facts.entry(*p).or_default();
-                g.0 |= git && !n.is_dir;
-                g.1 |= git && n.is_dir;
+                let g = facts.entry(p).or_default();
+                g.0 |= git && !n.is_dir();
+                g.1 |= git && n.is_dir();
                 g.2 |= marker;
             }
         }
@@ -588,20 +591,15 @@ impl TreeBuilder {
         for (i, &(r, _)) in kept.iter().enumerate() {
             let id = i as u32;
             ids.insert(r, id);
-            let link = (r != ROOT_REF)
-                .then(|| self.nodes.get(&r).and_then(|n| n.link.as_ref()))
-                .flatten();
-            let parent_name = link
-                .and_then(|(p, _)| self.nodes.get(p))
-                .and_then(|n| n.link.as_ref())
-                .map(|(_, n)| n.as_str());
+            let link = (r != ROOT_REF).then(|| self.nodes.link(r)).flatten();
+            let parent_name = link.and_then(|(p, _)| self.nodes.link(p)).map(|(_, n)| n);
             let (has_git_file, has_git_dir, has_project_marker) =
                 facts.get(&r).copied().unwrap_or_default();
             let s = sums.get(&r).copied().unwrap_or_default();
             out.push(DirEntry {
                 id,
-                parent: link.and_then(|(p, _)| ids.get(p).copied()),
-                name: link.map_or_else(|| self.label.clone(), |(_, n)| n.clone()),
+                parent: link.and_then(|(p, _)| ids.get(&p).copied()),
+                name: link.map_or_else(|| self.label.clone(), |(_, n)| n.to_string()),
                 allocated: s.allocated,
                 files: s.files,
                 flags: DirFlags {
@@ -622,14 +620,14 @@ impl TreeBuilder {
         let mut names = Vec::new();
         let mut cur = r;
         while cur != ROOT_REF {
-            let Some((p, n)) = self.nodes.get(&cur).and_then(|n| n.link.as_ref()) else {
+            let Some((p, n)) = self.nodes.link(cur) else {
                 break;
             };
-            names.push(n.as_str());
+            names.push(n);
             if names.len() > self.nodes.len() {
                 break;
             }
-            cur = *p;
+            cur = p;
         }
         names
             .iter()
@@ -638,30 +636,37 @@ impl TreeBuilder {
     }
 
     /// The largest non-empty files placed in the visible tree.
+    ///
+    /// Selected through an `n`-entry heap, so a volume's millions of files
+    /// are never collected: largest first, ties by lower record number.
     fn top_files(&self, infos: &HashMap<u64, DirInfo>, n: usize) -> Vec<FileEntry> {
-        let mut files: Vec<(u64, u64)> = self
-            .nodes
-            .iter()
-            .filter(|(r, node)| {
-                **r >= FIRST_USER_REF
-                    && !node.is_dir
-                    && node.footprint > 0
-                    && self.file_class(node, infos).0 == Class::Normal
-            })
-            .map(|(r, node)| (node.footprint, *r))
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        // Min-heap on (size, Reverse(ref)): its top is the entry to drop.
+        let mut heap: BinaryHeap<Reverse<(u64, Reverse<u64>)>> = BinaryHeap::new();
+        let candidates = self.nodes.iter().filter(|(r, node)| {
+            *r >= FIRST_USER_REF
+                && !node.is_dir()
+                && node.footprint > 0
+                && self.file_class(node, infos).0 == Class::Normal
+        });
+        for (r, node) in candidates {
+            heap.push(Reverse((node.footprint, Reverse(r))));
+            if heap.len() > n {
+                heap.pop();
+            }
+        }
+        let mut files: Vec<(u64, u64)> = heap
+            .into_iter()
+            .map(|Reverse((size, Reverse(r)))| (size, r))
             .collect();
         files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        files.truncate(n);
         files
             .into_iter()
             .map(|(allocated, r)| FileEntry {
                 path: self.path_of(r),
                 allocated,
-                modified_unix: self
-                    .nodes
-                    .get(&r)
-                    .and_then(|n| n.modified_unix)
-                    .unwrap_or(0),
+                modified_unix: self.nodes.get(r).and_then(Node::modified_unix).unwrap_or(0),
             })
             .collect()
     }
