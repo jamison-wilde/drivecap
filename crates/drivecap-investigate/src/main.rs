@@ -21,6 +21,8 @@
 mod app;
 mod changes;
 mod data;
+#[cfg(feature = "dev")]
+mod demo;
 mod explorer;
 mod files;
 mod format;
@@ -63,6 +65,11 @@ struct Args {
     #[cfg(feature = "dev")]
     #[arg(long)]
     store_root: Option<PathBuf>,
+    /// Developer builds only: show a fictional drive with five weeks of
+    /// snapshots (README screenshots); reads no real store or volume.
+    #[cfg(feature = "dev")]
+    #[arg(long, conflicts_with = "store_root")]
+    demo: bool,
     /// Developer builds only: open on this tab (changes, map, files), for
     /// screenshots.
     #[cfg(feature = "dev")]
@@ -146,13 +153,33 @@ fn ico_png(ico: &[u8], size: u8) -> Option<&[u8]> {
     })
 }
 
-/// Start the [`session`] worker reading the store at `root`. It sends to
-/// `msgs` and wakes `ctx`; if it panics or cannot start, the window shows
-/// the Failed screen instead of spinning forever.
+/// Builds the worker's [`session::Env`] on the worker thread.
+type MakeEnv = Box<dyn FnOnce() -> Box<dyn session::Env> + Send>;
+
+impl Args {
+    /// The worker's environment: the real store and volumes, or (dev
+    /// builds, `--demo`) the fictional drive.
+    fn make_env(&self) -> MakeEnv {
+        #[cfg(feature = "dev")]
+        if self.demo {
+            return Box::new(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                Box::new(demo::DemoEnv::new(now))
+            });
+        }
+        let (root, dev_store) = self.store_root();
+        Box::new(move || Box::new(sys::Win32Env::new(root, dev_store)))
+    }
+}
+
+/// Start the [`session`] worker on the environment `make_env` builds. It
+/// sends to `msgs` and wakes `ctx`; if it panics or cannot start, the
+/// window shows the Failed screen instead of spinning forever.
 fn spawn_session(
     ctx: egui::Context,
-    root: PathBuf,
-    dev_store: bool,
+    make_env: MakeEnv,
     cmds: std::sync::mpsc::Receiver<session::Cmd>,
     msgs: std::sync::mpsc::Sender<session::Msg>,
 ) {
@@ -171,12 +198,12 @@ fn spawn_session(
         .name("session".into())
         .spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let env = sys::Win32Env::new(root, dev_store);
+                let env = make_env();
                 let out = |m| {
                     let _ = msgs.send(m);
                     ctx.request_repaint();
                 };
-                session::run(&env, &cmds, &out);
+                session::run(env.as_ref(), &cmds, &out);
             }));
             if r.is_err() {
                 log::error!("investigate: the session worker panicked");
@@ -208,7 +235,7 @@ fn main() {
     );
     let (cmd_tx, cmd_rx) = channel();
     let (msg_tx, msg_rx) = channel();
-    let (root, dev_store) = args.store_root();
+    let make_env = args.make_env();
     let from_warning = args.from_warning;
     let first = args.volume.clone();
     let tab = args.tab();
@@ -231,7 +258,7 @@ fn main() {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             let worker_cmds = cmd_tx.clone();
-            spawn_session(cc.egui_ctx.clone(), root, dev_store, cmd_rx, msg_tx);
+            spawn_session(cc.egui_ctx.clone(), make_env, cmd_rx, msg_tx);
             let app = app::App::new(cc, cmd_tx, msg_rx, from_warning.is_some(), tab, forced_dark);
             // Open the asked-for volume, or the first supported one once
             // the list arrives (the worker handles an unknown id).

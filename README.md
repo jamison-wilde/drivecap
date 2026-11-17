@@ -257,6 +257,9 @@ cargo fmt && cargo clippy --all-targets && cargo test && ./scripts/doc-check.sh
 
 The README images are rendered by the real drawing code:
 `cargo test -p drivecap-cli --lib -- --ignored dump_readme_images && node scripts/readme-images.mjs`.
+The "Where did the space go?" screenshots show a fictional drive, never a
+real store: `cargo run -p drivecap-investigate --features dev -- --demo --theme dark --tab changes`
+(or `map`, `files`).
 
 ## How it's built
 
