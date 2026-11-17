@@ -7,6 +7,11 @@
 //! `HH:MM:SS.mmm [LEVEL] pid=N message`. At startup a log over
 //! [`MAX_LOG_BYTES`] is moved to `drivecap.log.1` (replacing the previous
 //! one), so the pair never exceeds about twice the limit per run.
+//!
+//! The SYSTEM helper is different ([`LogMode::Helper`], [`init_helper`]):
+//! it writes only through a pre-opened handle to
+//! `%ProgramData%\Drivecap\helper.log` in the verified store, truncates in
+//! place instead of renaming, and never touches `%TEMP%` (ADR-0004).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -39,11 +44,30 @@ impl LogLevel {
     }
 }
 
-/// `%TEMP%\drivecap.log` — the single log file.
+/// Which process is logging: the unelevated app, or the SYSTEM helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogMode {
+    /// Tray app / CLI: `%TEMP%\drivecap.log`.
+    App,
+    /// Elevated snapshot helper: `%ProgramData%\Drivecap\helper.log`,
+    /// inside the protected store directory. Never the temp directory: a
+    /// SYSTEM process's temp is typically `C:\Windows\Temp`, where users
+    /// can pre-create or link files (ADR-0004).
+    Helper,
+}
+
+/// Log file for `mode`. `temp_dir` is the process temp directory and
+/// `program_data` the `%ProgramData%` root.
+pub fn log_path_for(mode: LogMode, temp_dir: &Path, program_data: &Path) -> PathBuf {
+    match mode {
+        LogMode::App => temp_dir.join("drivecap.log"),
+        LogMode::Helper => program_data.join("Drivecap").join("helper.log"),
+    }
+}
+
+/// `%TEMP%\drivecap.log` — the app's log file.
 pub fn log_path() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push("drivecap.log");
-    p
+    log_path_for(LogMode::App, &std::env::temp_dir(), Path::new(""))
 }
 
 struct FileLogger;
@@ -57,16 +81,26 @@ impl log::Log for FileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path())
-        {
-            let pid = std::process::id();
-            let ts = timestamp();
-            let level = format_level(record.level());
-            // Intentionally ignored: logging-inside-logger must not recurse.
-            let _ = writeln!(f, "{ts} [{level}] pid={pid} {}", record.args());
+        let pid = std::process::id();
+        let ts = timestamp();
+        let level = format_level(record.level());
+        // Intentionally ignored: logging-inside-logger must not recurse.
+        match HELPER_SINK.get() {
+            // Helper mode: only the pre-opened, verified handle; never a path.
+            Some(sink) => {
+                if let Ok(mut f) = sink.lock() {
+                    let _ = writeln!(f, "{ts} [{level}] pid={pid} {}", record.args());
+                }
+            }
+            None => {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_path())
+                {
+                    let _ = writeln!(f, "{ts} [{level}] pid={pid} {}", record.args());
+                }
+            }
         }
     }
 
@@ -74,6 +108,26 @@ impl log::Log for FileLogger {
 }
 
 static FILE_LOGGER: FileLogger = FileLogger;
+
+/// Helper-mode log handle (see [`init_helper`]). Set means "never touch
+/// the app log path".
+static HELPER_SINK: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
+    std::sync::OnceLock::new();
+
+/// Helper-mode logging ([`LogMode::Helper`]): write only to `file`, an
+/// already-opened, verified handle (`helper_store::open_no_follow_append`
+/// on [`log_path_for`]`(Helper, …)`). `None` (store refused) disables
+/// logging rather than falling back to `%TEMP%`.
+pub fn init_helper(level: LogLevel, file: Option<std::fs::File>) {
+    match file {
+        Some(f) => {
+            let _ = HELPER_SINK.set(std::sync::Mutex::new(f));
+            let _ = log::set_logger(&FILE_LOGGER);
+            log::set_max_level(level.to_filter());
+        }
+        None => log::set_max_level(log::LevelFilter::Off),
+    }
+}
 
 /// Install the file logger and set the max level.
 ///
@@ -169,6 +223,24 @@ mod tests {
         let p = log_path();
         assert_eq!(p.file_name().unwrap().to_str(), Some("drivecap.log"));
         assert_eq!(p.parent().unwrap(), std::env::temp_dir().as_path());
+    }
+
+    #[test]
+    fn app_mode_logs_to_temp() {
+        let p = log_path_for(
+            LogMode::App,
+            Path::new(r"C:\Users\u\AppData\Local\Temp"),
+            Path::new(r"C:\ProgramData"),
+        );
+        assert_eq!(p, Path::new(r"C:\Users\u\AppData\Local\Temp\drivecap.log"));
+    }
+
+    #[test]
+    fn helper_mode_logs_to_the_store_never_temp() {
+        let temp = Path::new(r"C:\Windows\Temp");
+        let p = log_path_for(LogMode::Helper, temp, Path::new(r"C:\ProgramData"));
+        assert_eq!(p, Path::new(r"C:\ProgramData\Drivecap\helper.log"));
+        assert!(!p.starts_with(temp));
     }
 
     #[test]

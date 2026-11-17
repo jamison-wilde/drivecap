@@ -25,7 +25,9 @@ pub const TASK_NAME: &str = "Snapshot";
 /// Trait seam: start one run of the elevated snapshot helper.
 pub trait HelperLauncher: Send + Sync {
     /// Ask the helper to run once. Returns as soon as the run is
-    /// requested; it does not wait for the helper to finish.
+    /// requested; it does not wait for the helper to finish. Blocking COM
+    /// (Task Scheduler service round trip): call it from a worker thread,
+    /// never the UI thread (Task 7).
     fn run_snapshot(&self) -> DrivecapResult<()>;
 }
 
@@ -43,20 +45,28 @@ impl HelperLauncher for Win32TaskLauncher {
         unsafe {
             let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
             svc.Connect(&none, &none, &none, &none)?;
-            let folder = svc
+            let lookup = svc
                 .GetFolder(&BSTR::from(TASK_FOLDER))
-                .map_err(map_task_error)?;
-            let task = folder
-                .GetTask(&BSTR::from(TASK_NAME))
-                .map_err(map_task_error)?;
-            task.Run(&none).map_err(map_task_error)?;
+                .and_then(|folder| folder.GetTask(&BSTR::from(TASK_NAME)));
+            launch(lookup, |task| task.Run(&none).map(drop))?;
         }
         log::info!(r"helper: started task {TASK_FOLDER}\{TASK_NAME}");
         Ok(())
     }
 }
 
-/// Map a Task Scheduler failure: a missing folder or task becomes
+/// Run a looked-up task. Not-found from the lookup means "not installed";
+/// any failure of `run` itself (the task exists but would not start)
+/// stays a `Win32` error, whatever its code.
+fn launch<T>(
+    lookup: windows::core::Result<T>,
+    run: impl FnOnce(T) -> windows::core::Result<()>,
+) -> DrivecapResult<()> {
+    let task = lookup.map_err(map_task_error)?;
+    run(task).map_err(DrivecapError::Win32)
+}
+
+/// Map a folder/task lookup failure: a missing folder or task becomes
 /// `Config("helper task not installed")`; anything else stays `Win32`.
 fn map_task_error(e: windows::core::Error) -> DrivecapError {
     let code = e.code();
@@ -160,6 +170,26 @@ mod tests {
             matches!(&e, DrivecapError::Config(m) if m == "helper task not installed"),
             "got: {e}"
         );
+    }
+
+    #[test]
+    fn not_found_from_run_is_not_reported_as_missing_task() {
+        // The task exists (lookup Ok) but Run fails, e.g. the action's exe
+        // is gone: that is "start failed", not "not installed".
+        let e = launch(Ok(()), |()| Err(win_err(0x8007_0002))).unwrap_err();
+        assert!(matches!(e, DrivecapError::Win32(_)), "got: {e}");
+    }
+
+    #[test]
+    fn missing_task_at_lookup_is_not_installed_and_run_is_skipped() {
+        let mut ran = false;
+        let e = launch(Err::<(), _>(win_err(0x8007_0002)), |()| {
+            ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(e, DrivecapError::Config(_)), "got: {e}");
+        assert!(!ran);
     }
 
     #[test]

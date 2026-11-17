@@ -32,6 +32,7 @@ use drivecap_cli::card_wnd;
 use drivecap_cli::config::Config;
 #[cfg(debug_assertions)]
 use drivecap_cli::helper_proof;
+use drivecap_cli::helper_store;
 use drivecap_cli::log::{self as drivecap_log, LogLevel};
 use drivecap_cli::model::format_free;
 use drivecap_cli::paths;
@@ -40,6 +41,9 @@ use drivecap_cli::volumes::{self, VolumeSource, Win32Volumes};
 
 /// Named mutex guarding the single running instance.
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\Drivecap-SingleInstance-v1";
+
+/// Helper exit code when the ProgramData store fails its trust check.
+const HELPER_EXIT_STORE_REFUSED: i32 = 3;
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -114,12 +118,23 @@ fn run(level: LogLevel) {
     }
 }
 
-/// Elevated helper entry. Runs as SYSTEM under the scheduled task, so
-/// its log lands in the system temp directory. Snapshotting arrives with
+/// Elevated helper entry. Runs as SYSTEM under the scheduled task, so it
+/// never logs to `%TEMP%` (a SYSTEM temp is user-writable): only to
+/// `%ProgramData%\Drivecap\helper.log` inside the verified store, or not
+/// at all when the store is refused (ADR-0004). Takes no arguments in
+/// release builds; clap rejects any extra argv. Snapshotting arrives with
 /// the snapshot crate; for now only the debug-only `--proof` does
-/// anything (release builds never ship it).
+/// anything.
 fn helper(level: LogLevel, proof: bool) {
-    drivecap_log::init(level);
+    let log_file = helper_store::open_helper_log();
+    let store_ok = log_file.is_ok();
+    drivecap_log::init_helper(level, log_file.ok());
+    if !store_ok {
+        // Store refused (squatted, wrong owner/DACL, junction): no safe
+        // place to log, so the exit code (the task's Last Run Result) is
+        // the only signal.
+        std::process::exit(HELPER_EXIT_STORE_REFUSED);
+    }
     #[cfg(debug_assertions)]
     if proof {
         match helper_proof::write_proof() {
@@ -199,5 +214,17 @@ mod tests {
         assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: true })));
         let cli = Cli::try_parse_from(["drivecap", "helper"]).expect("parses");
         assert!(matches!(cli.cmd, Some(Cmd::Helper { proof: false })));
+    }
+
+    #[test]
+    fn helper_rejects_any_extra_argument() {
+        // The task action is the literal `helper`; nothing a caller passes
+        // to Run may reach the SYSTEM process (ADR-0004).
+        for extra in ["C:", "--volume", r"\\?\Volume{x}\", "--once"] {
+            assert!(
+                Cli::try_parse_from(["drivecap", "helper", extra]).is_err(),
+                "accepted {extra}"
+            );
+        }
     }
 }

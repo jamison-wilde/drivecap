@@ -1,11 +1,16 @@
-//! Elevation proof (ADR-0004), run unelevated after
-//! `scripts/dev-register-helper-task.ps1 -Arguments "helper --proof"`:
-//! starts `\Drivecap\Snapshot` through `Win32TaskLauncher`, waits for the
-//! helper to rewrite `%ProgramData%\Drivecap\proof.txt`, and checks it ran
-//! as SYSTEM, elevated. The task must point at a DEBUG build of
-//! `drivecap.exe`: `--proof` is compiled out of release builds.
+//! Elevation proof (ADR-0004). Starts `\Drivecap\Snapshot` through
+//! `Win32TaskLauncher`, waits for the helper to rewrite
+//! `%ProgramData%\Drivecap\proof.txt`, and checks it ran as SYSTEM,
+//! elevated.
 //!
-//! `cargo run -p drivecap-cli --example run_helper_task`
+//! Reproducing it today: `--proof` exists only in DEBUG builds (it was in
+//! the release build used for the 2026-11-16 proof, before it was gated).
+//! So: `cargo build -p drivecap-cli`, copy `target\debug\drivecap.exe` to
+//! an admin-only folder (e.g. `C:\Program Files\Drivecap-dev\`, elevated),
+//! register it elevated with
+//! `scripts/dev-register-helper-task.ps1 -Exe <that exe> -Arguments "helper --proof"`,
+//! run `cargo run -p drivecap-cli --example run_helper_task` unelevated,
+//! then `-Unregister` (elevated) immediately.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};

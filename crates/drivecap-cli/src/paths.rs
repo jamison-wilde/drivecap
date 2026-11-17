@@ -7,7 +7,9 @@
 //! Drivecap has no legacy layout, so there is no migration step. Don't
 //! add state files outside `~/.drivecap/` — keep the layout one folder.
 //! The log is the one exception: it lives at `%TEMP%\drivecap.log`
-//! (see [`crate::log`]).
+//! (see [`crate::log`]). The elevated helper's store,
+//! `%ProgramData%\Drivecap\` ([`program_data_dir`]), is machine state
+//! owned by SYSTEM (ADR-0004), not user state.
 
 use std::path::PathBuf;
 
@@ -26,6 +28,28 @@ pub fn config_path() -> PathBuf {
     let mut p = drivecap_dir();
     p.push("config.json");
     p
+}
+
+/// `%ProgramData%` (falls back to `C:\ProgramData`).
+pub fn program_data_root() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+/// `%ProgramData%\Drivecap\` — the elevated helper's protected store
+/// (ADR-0004). Only the helper and the installer create it.
+pub fn program_data_dir() -> PathBuf {
+    program_data_root().join("Drivecap")
+}
+
+/// `%ProgramData%\Drivecap\helper.log` — the helper's log.
+pub fn helper_log_path() -> PathBuf {
+    crate::log::log_path_for(
+        crate::log::LogMode::Helper,
+        &std::env::temp_dir(),
+        &program_data_root(),
+    )
 }
 
 /// `~/.drivecap/position.json` — saved card position.
@@ -50,6 +74,13 @@ mod tests {
         let p = config_path();
         assert_eq!(p.file_name().unwrap().to_str(), Some("config.json"));
         assert!(p.parent().unwrap().ends_with(".drivecap"));
+    }
+
+    #[test]
+    fn helper_log_lives_in_the_program_data_store() {
+        let p = helper_log_path();
+        assert_eq!(p.parent().unwrap(), program_data_dir().as_path());
+        assert_eq!(p.file_name().unwrap().to_str(), Some("helper.log"));
     }
 
     #[test]

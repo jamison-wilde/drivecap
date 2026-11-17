@@ -5,15 +5,15 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::PWSTR;
 
 use crate::error::{DrivecapError, DrivecapResult};
+use crate::helper_store::{ensure_store_dir, open_no_follow_append, sid_string};
+use crate::paths;
 
 /// Well-known SID of the LocalSystem account.
 pub const SYSTEM_SID: &str = "S-1-5-18";
@@ -28,18 +28,20 @@ pub fn proof_text(user_sid: &str, elevated: bool) -> String {
 
 /// `%ProgramData%\Drivecap\proof.txt`.
 pub fn proof_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-    PathBuf::from(base).join("Drivecap").join("proof.txt")
+    paths::program_data_dir().join("proof.txt")
 }
 
-/// Write the current process token's identity to [`proof_path`].
+/// Write the current process token's identity to [`proof_path`], under
+/// the same trust boundary as the helper log: verified store directory,
+/// no-follow open, truncated (limit 0 bytes) before writing.
 pub fn write_proof() -> DrivecapResult<PathBuf> {
+    use std::io::Write as _;
     let (sid, elevated) = token_identity()?;
     let path = proof_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| DrivecapError::io(dir, e))?;
-    }
-    std::fs::write(&path, proof_text(&sid, elevated)).map_err(|e| DrivecapError::io(&path, e))?;
+    ensure_store_dir(&paths::program_data_dir())?;
+    let mut f = open_no_follow_append(&path, 0)?;
+    f.write_all(proof_text(&sid, elevated).as_bytes())
+        .map_err(|e| DrivecapError::io(&path, e))?;
     Ok(path)
 }
 
@@ -59,8 +61,7 @@ fn query_token(token: HANDLE) -> DrivecapResult<(String, bool)> {
     let mut buf = vec![0u64; 64];
     let mut len = 0u32;
     // SAFETY: buffer is writable for the byte length passed; the SID
-    // pointer inside it is read while `buf` is alive; the string from
-    // ConvertSidToStringSidW is freed with LocalFree as documented.
+    // pointer inside it is read while `buf` is alive.
     let sid = unsafe {
         GetTokenInformation(
             token,
@@ -70,11 +71,7 @@ fn query_token(token: HANDLE) -> DrivecapResult<(String, bool)> {
             &mut len,
         )?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut s = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut s)?;
-        let out = s.to_string();
-        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
-        out.map_err(|e| DrivecapError::Config(format!("SID string: {e}")))?
+        sid_string(user.User.Sid)?
     };
     let mut elev = TOKEN_ELEVATION::default();
     // SAFETY: `elev` is a writable TOKEN_ELEVATION of the size passed.

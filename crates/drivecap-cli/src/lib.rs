@@ -72,6 +72,7 @@ pub mod error;
 pub mod font;
 #[cfg(debug_assertions)]
 pub mod helper_proof;
+pub mod helper_store;
 pub mod helper_task;
 pub mod layout;
 pub mod log;
