@@ -8,7 +8,8 @@
 //!
 //! Measured 2026-11-17 on a 550 GB system drive (3.72 M MFT slots), with
 //! the helper's 1 MiB file-name floor: the whole helper peaked at a
-//! 168.6 MB working set, about 89 MB of it this slot array. Accepted
+//! 168.6–169.9 MB working set over three runs, about 89 MB of it this
+//! slot array. Accepted
 //! against a 250 MB ceiling (the original target was 150 MB).
 
 /// Highest MFT index stored (2^28 records is a 256 GiB MFT): a record

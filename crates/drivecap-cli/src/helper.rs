@@ -16,9 +16,11 @@
 //! of the volume's last one, at most [`MAX_REQUESTS_PER_RUN`] request
 //! files read per run.
 //!
-//! Cost, measured 2026-11-17 (optimised build): C: (550 GB, 3.72 M MFT
-//! slots) in 6.5 s at a 168.6 MB peak working set; `C:dev` in 2.6 s at
-//! 66 MB. The ceiling accepted for C: is 250 MB.
+//! Cost, measured 2026-11-17 (optimised build, final live check): C:
+//! (550 GB, 3.72 M MFT records, 0 torn) in 5.9 s at a 169.9 MB peak
+//! working set, tree 520.88 of 520.91 GB used (99.99 %); `C:dev` in
+//! 2.5 s at 66.3 MB, 183.02 of 183.03 GB (100.00 %). The ceiling accepted
+//! for C: is 250 MB.
 
 use std::time::Instant;
 
