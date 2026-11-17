@@ -92,6 +92,8 @@ A drive selector (watched NTFS volumes), and a "snapshot age" line with Refresh.
 2. **Map.** Treemap of the whole drive (area = allocated size; click a box to zoom; breadcrumb to go back up), with an expandable size-tree table underneath (folder, size, % of drive bar). Folders that haven't changed in 30 days carry an "unchanged 30 days" tag (that is how `C:\dev2` gets noticed).
 3. **Files.** Largest files: path, size, modified age, category/safety tag; group-by toggle (none · file type · category).
 
+**"Since last warning" (user ruling, 2026-11-17):** the comparison is between the snapshot taken at this warning (the one shown) and the previous warning's snapshot, so the folder rows say what changed between the two warnings. The headline names the previous warning's time ("since last warning (Tue 18:46)"). The gap from the shown snapshot to live free space is not attributed to folders: it is part of "unattributed", with the snapshot's age beside it ("unattributed includes the 2 h since the snapshot"). This is `compare::pick_baseline`'s `LastWarning` rule; the UI text already says this, so no code change.
+
 Also allowed later, not in this version: sunburst, stacked area over time, category bar.
 
 **On every file and folder row and treemap box (user):**

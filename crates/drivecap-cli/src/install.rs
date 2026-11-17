@@ -2,18 +2,26 @@
 //! runs, as SYSTEM, to set up and tear down the snapshot helper
 //! (ADR-0004, ADR-0005).
 //!
-//! Install, repair and reinstall all do the same:
+//! Install, repair, reinstall and upgrade all do the same:
 //! 1. refuse unless this exe is `<Program Files>\Drivecap\drivecap.exe`
 //!    and the exe, its folder and every ancestor are admin-only writable;
-//! 2. delete any existing `%ProgramData%\Drivecap\` tree without following
-//!    links (a squatter's tree, or the previous install's), then recreate
-//!    it with its protected DACLs and write `owner.json`;
-//! 3. delete any existing `\Drivecap` task folder, create it with its
-//!    protected security descriptor, register `\Drivecap\Snapshot` with
-//!    its own (neither ever exists unprotected), then read both back and
-//!    check them and the task's action and settings.
+//! 2. stop and remove the old task, then keep an existing
+//!    `%ProgramData%\Drivecap\` tree only when it passes the no-follow trust
+//!    check and was recorded for the same owner (`install/keep.rs`: the
+//!    snapshot history survives; `requests\`, `helper.log` and
+//!    `helper.lock` are deleted); otherwise delete it without following
+//!    links (a squatter's tree, or another owner's) and recreate it with
+//!    its protected DACLs. Either way, write `owner.json`;
+//! 3. create the `\Drivecap` task folder with its protected security
+//!    descriptor, register `\Drivecap\Snapshot` with its own (neither ever
+//!    exists unprotected), then read both back and check them and the
+//!    task's action and settings.
 //!
 //! Any failure exits non-zero, which fails (and rolls back) the install.
+//! Registration fails closed: a failure after the old task is gone
+//! deletes the `\Drivecap` folder again, so a failed repair or upgrade
+//! leaves no task (ADR-0004 Consequences).
+//!
 //! Output goes to stdout only, which the MSI's `WixQuietExec` copies into
 //! the install log: never `%TEMP%` (as SYSTEM that is the user-writable
 //! `C:\Windows\Temp`).

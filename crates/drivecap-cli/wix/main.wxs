@@ -180,9 +180,12 @@
              runs the command hidden and copies its stdout into the MSI log
              (msiexec /l*v); a non-zero exit fails the custom action.
 
-             install-task (install, repair, reinstall, upgrade): deletes any
-             existing %ProgramData%\Drivecap tree without following links
-             and recreates it with its protected DACLs and owner.json; then
+             install-task (install, repair, reinstall, upgrade): keeps an
+             existing %ProgramData%\Drivecap tree that passes a no-follow
+             trust check and was recorded for the same owner (snapshot
+             history survives; requests\, helper.log and helper.lock are
+             deleted), otherwise deletes it without following links and
+             recreates it with its protected DACLs; rewrites owner.json; then
              deletes any \Drivecap task folder, creates it and registers
              \Drivecap\Snapshot with protected descriptors from the start,
              and reads everything back. Return="check": a failure rolls the
@@ -205,10 +208,13 @@
 
         <!-- Rollback of a first install's install-task: remove whatever it
              created. Scheduled just before it, so it runs (in reverse) while
-             the exe is still on disk. Not on a failed repair or upgrade: the
-             restored previous version keeps its task (it points at the same
-             pinned path), and a half-rebuilt store is refused by the helper
-             until a repair. -->
+             the exe is still on disk. Not on a failed repair or upgrade:
+             install-task removes the old task before it touches the store
+             and fails closed (any later failure deletes the \Drivecap folder
+             again), so the restored previous version has no task and its tray
+             says "helper task not installed" until a repair re-registers it;
+             a half-rebuilt store is likewise refused by the helper until a
+             repair (ADR-0004 Consequences). -->
         <SetProperty Id="DrivecapRollbackTask"
                      Value="&quot;[InstallDir]drivecap.exe&quot; uninstall-task"
                      Before="DrivecapRollbackTask"

@@ -26,7 +26,7 @@
 ## Hard rules
 
 1. **The exe location is admin-only writable: the exe, its folder (DLL planting) and every ancestor.**
-   - The MSI pins the folder to `[ProgramFiles64Folder]Drivecap`: `InstallDir` is a private property (not settable from the command line), reset by a type-35 SetDirectory action. `install-task` independently refuses an exe that is not `<Program Files>Drivecapdrivecap.exe` (64-bit known folder).
+   - The MSI pins the folder to `[ProgramFiles64Folder]Drivecap`: `InstallDir` is a private property (not settable from the command line), reset by a type-35 SetDirectory action. `install-task` independently refuses an exe that is not `<Program Files>\Drivecap\drivecap.exe` (64-bit known folder).
    - `install-task` walks the owner and DACL of each of those (and refuses a reparse point among them) before touching the store or the task, and fails the install otherwise.
    - The dev script walks them too and refuses without `-AllowUserWritable`. A dev registration is a user→SYSTEM hole: `-Unregister` right after testing.
 2. **The action is exactly `"<INSTALLDIR>drivecap.exe" helper`.**
