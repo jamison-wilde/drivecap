@@ -1,0 +1,1028 @@
+//! Tree aggregation: MFT records in, a pruned per-folder size tree out.
+//!
+//! [`TreeBuilder`] collects every parsed [`FileRecord`] of one volume, then
+//! [`TreeBuilder::finish`] resolves parents, sums each record's on-disk
+//! footprint (`data.allocated + other_allocated`) into its folder and every
+//! ancestor, folds other accounts' profiles into one total (see
+//! [`crate::privacy`]), and prunes the folder list to a size budget.
+//!
+//! Accounting — every footprint lands in exactly one of:
+//! - a folder's subtree ([`DirEntry::allocated`], rolled up to the root);
+//! - [`VolumeTree::metadata_bytes`]: records 0–23 (the NTFS metafiles,
+//!   `$BadClus` included), root-level `$`-prefixed names and everything
+//!   beneath them (`$Extend\…`);
+//! - [`VolumeTree::unresolved_bytes`]: records whose parent chain is
+//!   missing, not a directory or cyclic (the volume changed while it was
+//!   read), and stale extension records.
+//!
+//! Other users' bytes stay in their ancestors' subtree totals (`Users`, the
+//! root) and are also reported as [`VolumeTree::other_users_bytes`]; their
+//! folders and files never appear by name.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::mft::FileRecord;
+use crate::privacy::is_other_user_profile_under;
+
+/// MFT index of the volume's root directory.
+pub const ROOT_REF: u64 = 5;
+/// First MFT index that is not a reserved NTFS metafile slot.
+pub const FIRST_USER_REF: u64 = 24;
+
+/// Pruning and privacy options for [`TreeBuilder::finish`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOpts {
+    /// The owner's full profile path (e.g. `C:\Users\slain`); every other
+    /// profile is aggregated. `None` aggregates every profile.
+    pub owner_profile: Option<String>,
+    /// Folders below this subtree size are pruned (unless shallow enough).
+    pub floor_bytes: u64,
+    /// Folders at or above this depth (root = 0) are always kept.
+    pub always_depth: u8,
+    /// At most this many folders are kept, largest first.
+    pub max_entries: usize,
+    /// Length of the largest-files list.
+    pub top_files: usize,
+}
+
+impl Default for BuildOpts {
+    fn default() -> Self {
+        BuildOpts {
+            owner_profile: None,
+            floor_bytes: 64 << 20,
+            always_depth: 2,
+            max_entries: 20_000,
+            top_files: 500,
+        }
+    }
+}
+
+/// Facts about a folder's direct children that cleanup categories need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct DirFlags {
+    /// The folder holds a file named `.git` (a git worktree's link file).
+    pub has_git_file: bool,
+    /// The folder holds a directory named `.git` (a repository).
+    pub has_git_dir: bool,
+    /// The folder's parent is named `.worktrees` or `worktrees`.
+    pub under_worktrees_dir: bool,
+}
+
+impl DirFlags {
+    const GIT_FILE: u8 = 1;
+    const GIT_DIR: u8 = 2;
+    const UNDER_WORKTREES: u8 = 4;
+
+    /// No flag is set.
+    pub fn is_empty(&self) -> bool {
+        *self == DirFlags::default()
+    }
+
+    fn bits(self) -> u8 {
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        bit(self.has_git_file, Self::GIT_FILE)
+            | bit(self.has_git_dir, Self::GIT_DIR)
+            | bit(self.under_worktrees_dir, Self::UNDER_WORKTREES)
+    }
+
+    fn from_bits(b: u8) -> Self {
+        DirFlags {
+            has_git_file: b & Self::GIT_FILE != 0,
+            has_git_dir: b & Self::GIT_DIR != 0,
+            under_worktrees_dir: b & Self::UNDER_WORKTREES != 0,
+        }
+    }
+}
+
+/// Serialized as one bit-set integer to keep snapshots small.
+impl Serialize for DirFlags {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(self.bits())
+    }
+}
+
+impl<'de> Deserialize<'de> for DirFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        u8::deserialize(d).map(DirFlags::from_bits)
+    }
+}
+
+/// One kept folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntry {
+    /// Index of this entry in [`VolumeTree::dirs`] (the root is 0).
+    pub id: u32,
+    /// Parent's id; `None` for the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    /// Folder name; the root's is the mount label (`C:\`, `C:\dev\`).
+    pub name: String,
+    /// Allocated bytes of the whole subtree, pruned descendants included
+    /// (their bytes are the implicit remainder `allocated − Σ kept
+    /// children`).
+    pub allocated: u64,
+    /// Files in the whole subtree (a hard-linked file once).
+    pub files: u64,
+    /// Child facts for cleanup categories.
+    #[serde(default, skip_serializing_if = "DirFlags::is_empty")]
+    pub flags: DirFlags,
+}
+
+/// One of the largest files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    /// Full path under the mount label.
+    pub path: String,
+    /// Allocated bytes.
+    pub allocated: u64,
+    /// `$STANDARD_INFORMATION` last-modified time, Unix seconds (0 when
+    /// unknown).
+    pub modified_unix: i64,
+}
+
+/// A volume's aggregated, pruned folder tree.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeTree {
+    /// Kept folders, parents before children; `dirs[i].id == i`.
+    pub dirs: Vec<DirEntry>,
+    /// Largest files (other users' excluded), largest first.
+    pub top_files: Vec<FileEntry>,
+    /// NTFS metafiles and root-level `$` entries.
+    pub metadata_bytes: u64,
+    /// Other accounts' profiles (also inside their ancestors' totals).
+    pub other_users_bytes: u64,
+    /// Records that could not be placed in the tree.
+    pub unresolved_bytes: u64,
+    /// Root subtree + metadata + unresolved.
+    pub total_allocated: u64,
+}
+
+/// `parent` joined with `name` by one `\`.
+pub(crate) fn join(parent: &str, name: &str) -> String {
+    if parent.ends_with('\\') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}\\{name}")
+    }
+}
+
+impl VolumeTree {
+    /// Full path of every kept folder, indexed by id.
+    pub fn paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.dirs.len());
+        for d in &self.dirs {
+            let p = match d.parent.and_then(|p| out.get(p as usize)) {
+                Some(parent) => join(parent, &d.name),
+                None => d.name.clone(),
+            };
+            out.push(p);
+        }
+        out
+    }
+}
+
+/// What a base record contributes, trimmed to what aggregation needs.
+struct Node {
+    seq: u16,
+    is_dir: bool,
+    /// Parent and name from the first (Win32-preferred) `$FILE_NAME`.
+    link: Option<(u64, String)>,
+    footprint: u64,
+    modified_unix: Option<i64>,
+}
+
+/// An extension record, merged into its base in [`TreeBuilder::finish`].
+struct Ext {
+    base: u64,
+    base_seq: u16,
+    footprint: u64,
+    link: Option<(u64, String)>,
+}
+
+/// Where a record's bytes are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Normal,
+    OtherUser,
+    Metadata,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirInfo {
+    class: Class,
+    depth: u32,
+}
+
+const UNRESOLVED: DirInfo = DirInfo {
+    class: Class::Unresolved,
+    depth: 0,
+};
+
+fn footprint(rec: &FileRecord) -> u64 {
+    rec.data
+        .map_or(0, |d| d.allocated)
+        .saturating_add(rec.other_allocated)
+}
+
+fn is_metadata_name(name: &str) -> bool {
+    name.starts_with('$')
+}
+
+/// Collects one volume's records; see the module docs.
+pub struct TreeBuilder {
+    label: String,
+    nodes: HashMap<u64, Node>,
+    exts: Vec<Ext>,
+}
+
+impl TreeBuilder {
+    /// A builder whose root is shown as `volume_root_label` (`C:\`, or
+    /// `C:\dev\` for a folder-mounted volume).
+    pub fn new(volume_root_label: &str) -> Self {
+        let mut label = volume_root_label.to_string();
+        if !label.ends_with('\\') {
+            label.push('\\');
+        }
+        TreeBuilder {
+            label,
+            nodes: HashMap::new(),
+            exts: Vec::new(),
+        }
+    }
+
+    /// Add one parsed record (base or extension, in any order). A record
+    /// added twice under one index replaces the earlier one.
+    pub fn add(&mut self, rec: FileRecord) {
+        let fp = footprint(&rec);
+        let link = rec.names.into_iter().next().map(|n| (n.parent_ref, n.name));
+        if let (Some(base), Some(base_seq)) = (rec.base_ref, rec.base_seq) {
+            self.exts.push(Ext {
+                base,
+                base_seq,
+                footprint: fp,
+                link,
+            });
+            return;
+        }
+        self.nodes.insert(
+            rec.ref_no,
+            Node {
+                seq: rec.seq,
+                is_dir: rec.is_dir,
+                link,
+                footprint: fp,
+                modified_unix: rec.modified_unix,
+            },
+        );
+    }
+
+    /// Resolve, aggregate and prune.
+    pub fn finish(mut self, opts: &BuildOpts) -> VolumeTree {
+        let mut acc = Accounts {
+            unresolved: self.merge_extensions(),
+            ..Accounts::default()
+        };
+        let infos = self.classify_dirs(opts.owner_profile.as_deref());
+        let mut sums = self.sum_records(&infos, &mut acc);
+        self.roll_up(&infos, &mut sums);
+        let kept = prune(&infos, &sums, opts);
+        let dirs = self.dir_entries(&kept, &sums);
+        let top_files = self.top_files(&infos, opts.top_files);
+        let root_bytes = dirs.first().map_or(0, |d| d.allocated);
+        VolumeTree {
+            dirs,
+            top_files,
+            metadata_bytes: acc.metadata,
+            other_users_bytes: acc.other_users,
+            unresolved_bytes: acc.unresolved,
+            total_allocated: root_bytes
+                .saturating_add(acc.metadata)
+                .saturating_add(acc.unresolved),
+        }
+    }
+
+    /// Fold each extension into its base when the base's sequence number
+    /// matches; returns the bytes of stale or homeless extensions.
+    fn merge_extensions(&mut self) -> u64 {
+        let mut lost: u64 = 0;
+        for e in std::mem::take(&mut self.exts) {
+            match self.nodes.get_mut(&e.base) {
+                Some(n) if n.seq == e.base_seq => {
+                    n.footprint = n.footprint.saturating_add(e.footprint);
+                    if n.link.is_none() {
+                        n.link = e.link;
+                    }
+                }
+                _ => lost = lost.saturating_add(e.footprint),
+            }
+        }
+        lost
+    }
+
+    /// Class and depth of every directory reachable from the root; the
+    /// root is synthesized when its record is missing.
+    fn classify_dirs(&self, owner: Option<&str>) -> HashMap<u64, DirInfo> {
+        let mut infos: HashMap<u64, DirInfo> = HashMap::new();
+        infos.insert(
+            ROOT_REF,
+            DirInfo {
+                class: Class::Normal,
+                depth: 0,
+            },
+        );
+        let mut chain = Vec::new();
+        let mut in_chain = HashSet::new();
+        for (&start, node) in &self.nodes {
+            if !node.is_dir || infos.contains_key(&start) {
+                continue;
+            }
+            chain.clear();
+            in_chain.clear();
+            let mut cur = start;
+            // Walk up to the first known ancestor; a missing or non-dir
+            // parent, or a cycle, makes the whole chain unresolved.
+            let mut info = loop {
+                if let Some(&i) = infos.get(&cur) {
+                    break i;
+                }
+                if !in_chain.insert(cur) {
+                    break UNRESOLVED;
+                }
+                match self.nodes.get(&cur) {
+                    Some(n) if n.is_dir => match &n.link {
+                        Some((p, _)) => {
+                            chain.push(cur);
+                            cur = *p;
+                        }
+                        None => {
+                            chain.push(cur);
+                            break UNRESOLVED;
+                        }
+                    },
+                    _ => break UNRESOLVED,
+                }
+            };
+            for &r in chain.iter().rev() {
+                info = self.child_info(r, info, owner);
+                infos.insert(r, info);
+            }
+        }
+        infos
+    }
+
+    /// A directory's class from its parent's.
+    fn child_info(&self, r: u64, parent: DirInfo, owner: Option<&str>) -> DirInfo {
+        let depth = parent.depth + 1;
+        let (parent_ref, name) = match self.nodes.get(&r).and_then(|n| n.link.as_ref()) {
+            Some((p, n)) => (*p, n.as_str()),
+            None => return UNRESOLVED,
+        };
+        let class = match parent.class {
+            Class::Normal if r < FIRST_USER_REF => Class::Metadata,
+            Class::Normal if depth == 1 && is_metadata_name(name) => Class::Metadata,
+            Class::Normal if depth == 2 && self.is_other_profile(parent_ref, name, owner) => {
+                Class::OtherUser
+            }
+            c => c,
+        };
+        DirInfo { class, depth }
+    }
+
+    /// `<root>\<parent name>\<name>` is another account's profile.
+    fn is_other_profile(&self, parent_ref: u64, name: &str, owner: Option<&str>) -> bool {
+        let Some((_, users)) = self.nodes.get(&parent_ref).and_then(|n| n.link.as_ref()) else {
+            return false;
+        };
+        let path = join(&join(&self.label, users), name);
+        is_other_user_profile_under(&self.label, &path, owner)
+    }
+
+    /// Class of a file: its parent directory's, or metadata for a
+    /// root-level `$` name.
+    fn file_class(&self, node: &Node, infos: &HashMap<u64, DirInfo>) -> (Class, Option<u64>) {
+        let Some((p, name)) = &node.link else {
+            return (Class::Unresolved, None);
+        };
+        match infos.get(p) {
+            Some(i) if i.class == Class::Normal && i.depth == 0 && is_metadata_name(name) => {
+                (Class::Metadata, None)
+            }
+            Some(i) => (i.class, Some(*p)),
+            None => (Class::Unresolved, None),
+        }
+    }
+
+    /// Book every record's footprint: metadata / unresolved totals, or its
+    /// directory's own sum (a directory's own bytes, a file's bytes in its
+    /// parent).
+    fn sum_records(&self, infos: &HashMap<u64, DirInfo>, acc: &mut Accounts) -> HashMap<u64, Sum> {
+        let mut sums: HashMap<u64, Sum> = HashMap::new();
+        for (&r, node) in &self.nodes {
+            let (class, into, is_file) = if r < FIRST_USER_REF {
+                (Class::Metadata, None, false)
+            } else if node.is_dir {
+                let class = infos.get(&r).map_or(Class::Unresolved, |i| i.class);
+                (class, Some(r), false)
+            } else {
+                let (class, parent) = self.file_class(node, infos);
+                (class, parent, true)
+            };
+            let fp = node.footprint;
+            match (class, into) {
+                (Class::Metadata, _) => acc.metadata = acc.metadata.saturating_add(fp),
+                (Class::Normal | Class::OtherUser, Some(d)) => {
+                    if class == Class::OtherUser {
+                        acc.other_users = acc.other_users.saturating_add(fp);
+                    }
+                    let s = sums.entry(d).or_default();
+                    s.allocated = s.allocated.saturating_add(fp);
+                    s.files += u64::from(is_file);
+                }
+                _ => acc.unresolved = acc.unresolved.saturating_add(fp),
+            }
+        }
+        sums
+    }
+
+    /// Add every placed directory's sum into its ancestors, deepest first.
+    fn roll_up(&self, infos: &HashMap<u64, DirInfo>, sums: &mut HashMap<u64, Sum>) {
+        let mut order: Vec<(u32, u64)> = infos
+            .iter()
+            .filter(|(r, i)| matches!(i.class, Class::Normal | Class::OtherUser) && **r != ROOT_REF)
+            .map(|(r, i)| (i.depth, *r))
+            .collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, r) in order {
+            let Some((p, _)) = self.nodes.get(&r).and_then(|n| n.link.as_ref()) else {
+                continue;
+            };
+            let s = sums.get(&r).copied().unwrap_or_default();
+            let ps = sums.entry(*p).or_default();
+            ps.allocated = ps.allocated.saturating_add(s.allocated);
+            ps.files += s.files;
+        }
+    }
+
+    /// Kept directories (sorted parents first) as entries with dense ids.
+    fn dir_entries(&self, kept: &[(u64, u32)], sums: &HashMap<u64, Sum>) -> Vec<DirEntry> {
+        let mut ids: HashMap<u64, u32> = HashMap::with_capacity(kept.len());
+        let mut git: HashMap<u64, (bool, bool)> = HashMap::new();
+        for n in self.nodes.values() {
+            if let Some((p, name)) = &n.link
+                && name.eq_ignore_ascii_case(".git")
+            {
+                let g = git.entry(*p).or_default();
+                if n.is_dir {
+                    g.1 = true;
+                } else {
+                    g.0 = true;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(kept.len());
+        for (i, &(r, _)) in kept.iter().enumerate() {
+            let id = i as u32;
+            ids.insert(r, id);
+            let link = (r != ROOT_REF)
+                .then(|| self.nodes.get(&r).and_then(|n| n.link.as_ref()))
+                .flatten();
+            let parent_name = link
+                .and_then(|(p, _)| self.nodes.get(p))
+                .and_then(|n| n.link.as_ref())
+                .map(|(_, n)| n.as_str());
+            let (has_git_file, has_git_dir) = git.get(&r).copied().unwrap_or_default();
+            let s = sums.get(&r).copied().unwrap_or_default();
+            out.push(DirEntry {
+                id,
+                parent: link.and_then(|(p, _)| ids.get(p).copied()),
+                name: link.map_or_else(|| self.label.clone(), |(_, n)| n.clone()),
+                allocated: s.allocated,
+                files: s.files,
+                flags: DirFlags {
+                    has_git_file,
+                    has_git_dir,
+                    under_worktrees_dir: parent_name.is_some_and(|n| {
+                        n.eq_ignore_ascii_case(".worktrees") || n.eq_ignore_ascii_case("worktrees")
+                    }),
+                },
+            });
+        }
+        out
+    }
+
+    /// Full path of a placed record.
+    fn path_of(&self, r: u64) -> String {
+        let mut names = Vec::new();
+        let mut cur = r;
+        while cur != ROOT_REF {
+            let Some((p, n)) = self.nodes.get(&cur).and_then(|n| n.link.as_ref()) else {
+                break;
+            };
+            names.push(n.as_str());
+            if names.len() > self.nodes.len() {
+                break;
+            }
+            cur = *p;
+        }
+        names
+            .iter()
+            .rev()
+            .fold(self.label.clone(), |acc, n| join(&acc, n))
+    }
+
+    /// The largest non-empty files placed in the visible tree.
+    fn top_files(&self, infos: &HashMap<u64, DirInfo>, n: usize) -> Vec<FileEntry> {
+        let mut files: Vec<(u64, u64)> = self
+            .nodes
+            .iter()
+            .filter(|(r, node)| {
+                **r >= FIRST_USER_REF
+                    && !node.is_dir
+                    && node.footprint > 0
+                    && self.file_class(node, infos).0 == Class::Normal
+            })
+            .map(|(r, node)| (node.footprint, *r))
+            .collect();
+        files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        files.truncate(n);
+        files
+            .into_iter()
+            .map(|(allocated, r)| FileEntry {
+                path: self.path_of(r),
+                allocated,
+                modified_unix: self
+                    .nodes
+                    .get(&r)
+                    .and_then(|n| n.modified_unix)
+                    .unwrap_or(0),
+            })
+            .collect()
+    }
+}
+
+/// Totals outside the visible tree.
+#[derive(Default)]
+struct Accounts {
+    metadata: u64,
+    other_users: u64,
+    unresolved: u64,
+}
+
+/// A directory's subtree bytes and file count.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sum {
+    allocated: u64,
+    files: u64,
+}
+
+/// Visible directories kept by depth / floor, capped at `max_entries`
+/// largest first, returned parents first as `(ref, depth)`.
+///
+/// A parent's subtree is never smaller than a child's and is shallower, so
+/// every kept directory's ancestors are kept too (ties keep the shallower).
+fn prune(
+    infos: &HashMap<u64, DirInfo>,
+    sums: &HashMap<u64, Sum>,
+    opts: &BuildOpts,
+) -> Vec<(u64, u32)> {
+    let size = |r: u64| sums.get(&r).map_or(0, |s| s.allocated);
+    let mut cands: Vec<(u64, u32)> = infos
+        .iter()
+        .filter(|(r, i)| {
+            i.class == Class::Normal
+                && (i.depth <= u32::from(opts.always_depth) || size(**r) >= opts.floor_bytes)
+        })
+        .map(|(r, i)| (*r, i.depth))
+        .collect();
+    cands.sort_unstable_by(|a, b| {
+        size(b.0)
+            .cmp(&size(a.0))
+            .then(a.1.cmp(&b.1))
+            .then(a.0.cmp(&b.0))
+    });
+    cands.truncate(opts.max_entries.max(1));
+    cands.sort_unstable_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then(size(b.0).cmp(&size(a.0)))
+            .then(a.0.cmp(&b.0))
+    });
+    cands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mft::{AttrFlags, DataSize, FileName, Namespace};
+
+    fn rec(ref_no: u64, parent: u64, name: &str, is_dir: bool, alloc: u64) -> FileRecord {
+        FileRecord {
+            ref_no,
+            seq: 1,
+            in_use: true,
+            is_dir,
+            base_ref: None,
+            base_seq: None,
+            names: vec![FileName {
+                parent_ref: parent,
+                name: name.to_string(),
+                namespace: Namespace::Win32,
+            }],
+            data: (!is_dir).then_some(DataSize {
+                allocated: alloc,
+                real: alloc,
+                resident: false,
+                sparse: false,
+                compressed: false,
+            }),
+            other_allocated: 0,
+            has_attribute_list: false,
+            flags: AttrFlags::default(),
+            modified_unix: Some(1_700_000_000),
+        }
+    }
+
+    fn dir(r: u64, p: u64, n: &str) -> FileRecord {
+        rec(r, p, n, true, 0)
+    }
+
+    fn file(r: u64, p: u64, n: &str, a: u64) -> FileRecord {
+        rec(r, p, n, false, a)
+    }
+
+    fn root() -> FileRecord {
+        dir(ROOT_REF, ROOT_REF, ".")
+    }
+
+    fn keep_all() -> BuildOpts {
+        BuildOpts {
+            floor_bytes: 0,
+            always_depth: 255,
+            ..BuildOpts::default()
+        }
+    }
+
+    fn build_at(label: &str, recs: Vec<FileRecord>, opts: &BuildOpts) -> VolumeTree {
+        let mut b = TreeBuilder::new(label);
+        for r in recs {
+            b.add(r);
+        }
+        b.finish(opts)
+    }
+
+    fn build(recs: Vec<FileRecord>, opts: &BuildOpts) -> VolumeTree {
+        build_at(r"C:\", recs, opts)
+    }
+
+    fn get<'a>(t: &'a VolumeTree, path: &str) -> Option<&'a DirEntry> {
+        let paths = t.paths();
+        let i = paths.iter().position(|p| p.eq_ignore_ascii_case(path))?;
+        t.dirs.get(i)
+    }
+
+    fn size(t: &VolumeTree, path: &str) -> u64 {
+        get(t, path)
+            .unwrap_or_else(|| panic!("{path} kept"))
+            .allocated
+    }
+
+    #[test]
+    fn sums_subtree_allocated() {
+        let mut a = dir(30, ROOT_REF, "A");
+        a.other_allocated = 10; // its $INDEX_ALLOCATION
+        let t = build(
+            vec![
+                root(),
+                a,
+                dir(31, 30, "B"),
+                file(40, 31, "f1", 100),
+                file(41, 30, "f2", 50),
+                file(42, ROOT_REF, "top.bin", 7),
+            ],
+            &keep_all(),
+        );
+        assert_eq!(size(&t, r"C:\A\B"), 100);
+        assert_eq!(size(&t, r"C:\A"), 160);
+        assert_eq!(size(&t, r"C:\"), 167);
+        assert_eq!(get(&t, r"C:\A").expect("A").files, 2);
+        assert_eq!(get(&t, r"C:\").expect("root").files, 3);
+        assert_eq!(t.dirs[0].parent, None);
+        assert_eq!(t.dirs[0].name, r"C:\");
+        assert!(t.dirs.iter().enumerate().all(|(i, d)| d.id as usize == i));
+        assert_eq!(t.total_allocated, 167);
+    }
+
+    #[test]
+    fn folder_mount_paths_render_under_mount() {
+        let t = build_at(
+            r"C:\dev\",
+            vec![root(), dir(30, ROOT_REF, "proj"), file(40, 30, "big", 9)],
+            &keep_all(),
+        );
+        assert_eq!(t.dirs[0].name, r"C:\dev\");
+        assert_eq!(size(&t, r"C:\dev\proj"), 9);
+        assert_eq!(t.top_files[0].path, r"C:\dev\proj\big");
+    }
+
+    #[test]
+    fn hard_link_counted_once() {
+        let mut f = file(40, 30, "linked", 1000);
+        f.names.push(FileName {
+            parent_ref: 31,
+            name: "linked".into(),
+            namespace: Namespace::Posix,
+        });
+        let t = build(
+            vec![root(), dir(30, ROOT_REF, "A"), dir(31, ROOT_REF, "B"), f],
+            &keep_all(),
+        );
+        assert_eq!(size(&t, r"C:\A"), 1000, "first Win32 name's parent wins");
+        assert_eq!(size(&t, r"C:\B"), 0);
+        assert_eq!(size(&t, r"C:\"), 1000);
+        assert_eq!(t.top_files.len(), 1);
+    }
+
+    #[test]
+    fn badclus_goes_to_metadata() {
+        let mut badclus = file(8, ROOT_REF, "$BadClus", 0);
+        badclus.other_allocated = 4096; // named sparse $Bad: ≈ 0 real clusters
+        let mut root = root();
+        root.other_allocated = 64; // root's own index
+        let t = build(
+            vec![
+                root,
+                badclus,
+                file(0, ROOT_REF, "$MFT", 1 << 20),
+                dir(11, ROOT_REF, "$Extend"),
+                file(40, 11, "$UsnJrnl", 1000),
+                file(41, ROOT_REF, "$Secure-like", 5),
+                dir(42, ROOT_REF, "$Recycle.Bin"),
+                file(43, 42, "deleted.bin", 300),
+                file(44, ROOT_REF, "real.txt", 3),
+            ],
+            &keep_all(),
+        );
+        assert_eq!(
+            t.metadata_bytes,
+            4096 + 64 + (1 << 20) + 1000 + 5 + 300,
+            "records 0-23, root-level $ names and their contents"
+        );
+        assert_eq!(size(&t, r"C:\"), 3, "metadata never summed as folder data");
+        assert!(t.dirs.iter().all(|d| !d.name.starts_with('$')));
+        assert!(t.top_files.iter().all(|f| f.path == r"C:\real.txt"));
+        assert_eq!(t.total_allocated, t.metadata_bytes + 3);
+    }
+
+    #[test]
+    fn orphan_parent_goes_to_unresolved() {
+        let t = build(
+            vec![
+                root(),
+                file(40, 999, "lost.bin", 70),
+                dir(50, 51, "loopA"),
+                dir(51, 50, "loopB"),
+                file(52, 50, "in-loop", 20),
+                file(53, 40, "child-of-file", 5),
+                file(41, ROOT_REF, "ok", 1),
+            ],
+            &keep_all(),
+        );
+        assert_eq!(t.unresolved_bytes, 95);
+        assert_eq!(size(&t, r"C:\"), 1);
+        assert_eq!(t.dirs.len(), 1, "cyclic dirs are not kept");
+        assert_eq!(t.total_allocated, 96);
+    }
+
+    #[test]
+    fn extension_footprint_merges_into_base() {
+        let mut base = file(40, 30, "big.vhdx", 0);
+        base.seq = 7;
+        base.data = None; // the $DATA lives in the extension
+        base.has_attribute_list = true;
+        let mut ext = file(41, 0, "", 5000);
+        ext.names.clear();
+        ext.other_allocated = 100;
+        ext.base_ref = Some(40);
+        ext.base_seq = Some(7);
+        // Extension first: order must not matter.
+        let t = build(
+            vec![ext, root(), dir(30, ROOT_REF, "vm"), base],
+            &keep_all(),
+        );
+        assert_eq!(size(&t, r"C:\vm"), 5100);
+        assert_eq!(get(&t, r"C:\vm").expect("vm").files, 1, "base counted once");
+        assert_eq!(t.top_files[0].allocated, 5100);
+        assert_eq!(t.unresolved_bytes, 0);
+    }
+
+    #[test]
+    fn stale_extension_goes_to_unresolved() {
+        let mut base = file(40, 30, "reused.bin", 10);
+        base.seq = 8;
+        let mut stale = file(41, 0, "", 5000);
+        stale.names.clear();
+        stale.base_ref = Some(40);
+        stale.base_seq = Some(7);
+        let mut homeless = file(42, 0, "", 30);
+        homeless.names.clear();
+        homeless.base_ref = Some(77);
+        homeless.base_seq = Some(1);
+        let t = build(
+            vec![root(), dir(30, ROOT_REF, "d"), base, stale, homeless],
+            &keep_all(),
+        );
+        assert_eq!(size(&t, r"C:\d"), 10);
+        assert_eq!(t.unresolved_bytes, 5030);
+    }
+
+    fn profiles() -> Vec<FileRecord> {
+        vec![
+            root(),
+            dir(30, ROOT_REF, "Users"),
+            dir(31, 30, "bob"),
+            dir(32, 31, "Secret Plans"),
+            file(40, 32, "bob-diary.docx", 1000),
+            file(41, 31, "bob.dat", 500),
+            dir(33, 30, "Public"),
+            file(42, 33, "shared.txt", 10),
+            dir(34, 30, "Me"),
+            file(43, 34, "mine.txt", 20),
+        ]
+    }
+
+    #[test]
+    fn other_profiles_aggregated_on_any_volume() {
+        let opts = BuildOpts {
+            owner_profile: Some(r"D:\Users\me".into()),
+            ..keep_all()
+        };
+        let t = build(profiles(), &opts);
+        assert_eq!(t.other_users_bytes, 1520, "bob and C:\\Users\\Me");
+        assert_eq!(size(&t, r"C:\Users"), 1530, "bytes stay in Users");
+        assert!(get(&t, r"C:\Users\Public").is_some());
+        for gone in ["bob", "Secret Plans", "Me"] {
+            assert!(t.dirs.iter().all(|d| d.name != gone), "{gone} hidden");
+        }
+        assert!(
+            t.top_files
+                .iter()
+                .all(|f| !f.path.contains("bob") && !f.path.contains("mine")),
+            "{:?}",
+            t.top_files
+        );
+    }
+
+    #[test]
+    fn owner_profile_kept() {
+        let opts = BuildOpts {
+            owner_profile: Some(r"c:\users\ME\".into()),
+            ..keep_all()
+        };
+        let t = build(profiles(), &opts);
+        assert_eq!(size(&t, r"C:\Users\Me"), 20);
+        assert_eq!(t.other_users_bytes, 1500);
+        assert!(
+            t.top_files
+                .iter()
+                .any(|f| f.path == r"C:\Users\Me\mine.txt")
+        );
+    }
+
+    fn deep() -> Vec<FileRecord> {
+        vec![
+            root(),
+            dir(30, ROOT_REF, "a"),
+            dir(31, 30, "b"),
+            dir(32, 31, "small"),
+            file(40, 32, "s", 10),
+            dir(33, 31, "big"),
+            file(41, 33, "g", 1000),
+            dir(34, ROOT_REF, "tiny"),
+            file(42, 34, "t", 1),
+        ]
+    }
+
+    #[test]
+    fn prune_keeps_depth_and_floor_and_cap() {
+        let opts = BuildOpts {
+            floor_bytes: 100,
+            always_depth: 2,
+            ..BuildOpts::default()
+        };
+        let t = build(deep(), &opts);
+        assert!(get(&t, r"C:\tiny").is_some(), "depth 1 always kept");
+        assert!(get(&t, r"C:\a\b").is_some(), "depth 2 always kept");
+        assert!(get(&t, r"C:\a\b\big").is_some(), "over the floor");
+        assert!(get(&t, r"C:\a\b\small").is_none(), "deep and small");
+
+        let capped = build(
+            deep(),
+            &BuildOpts {
+                max_entries: 3,
+                ..opts
+            },
+        );
+        let names: Vec<&str> = capped.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, [r"C:\", "a", "b"], "largest first; parents first");
+    }
+
+    #[test]
+    fn pruned_bytes_stay_in_parent() {
+        let opts = BuildOpts {
+            floor_bytes: 100,
+            always_depth: 2,
+            ..BuildOpts::default()
+        };
+        let t = build(deep(), &opts);
+        let b = get(&t, r"C:\a\b").expect("b");
+        assert_eq!(b.allocated, 1010);
+        let kept_children: u64 = t
+            .dirs
+            .iter()
+            .filter(|d| d.parent == Some(b.id))
+            .map(|d| d.allocated)
+            .sum();
+        assert_eq!(b.allocated - kept_children, 10, "pruned 'small' remains");
+        assert_eq!(b.files, 2);
+    }
+
+    #[test]
+    fn top_files_excludes_other_users() {
+        let mut recs = profiles();
+        let mut old = file(44, ROOT_REF, "old.iso", 700);
+        old.modified_unix = Some(1_600_000_000);
+        recs.push(old);
+        recs.push(file(45, ROOT_REF, "empty", 0));
+        let opts = BuildOpts {
+            owner_profile: Some(r"C:\Users\Me".into()),
+            top_files: 2,
+            ..keep_all()
+        };
+        let t = build(recs, &opts);
+        assert_eq!(
+            t.top_files,
+            vec![
+                FileEntry {
+                    path: r"C:\old.iso".into(),
+                    allocated: 700,
+                    modified_unix: 1_600_000_000
+                },
+                FileEntry {
+                    path: r"C:\Users\Me\mine.txt".into(),
+                    allocated: 20,
+                    modified_unix: 1_700_000_000
+                },
+            ],
+            "bob's 1000-byte file is larger but hidden"
+        );
+    }
+
+    #[test]
+    fn git_file_flag_marks_worktree() {
+        let t = build(
+            vec![
+                root(),
+                dir(30, ROOT_REF, "dev"),
+                dir(31, 30, ".worktrees"),
+                dir(32, 31, "feat"),
+                file(40, 32, ".git", 0),
+                dir(33, 32, "target"),
+                dir(34, 31, "old"),
+                dir(35, 30, "repo"),
+                dir(36, 35, ".git"),
+            ],
+            &keep_all(),
+        );
+        let flags = |p: &str| get(&t, p).expect(p).flags;
+        assert_eq!(
+            flags(r"C:\dev\.worktrees\feat"),
+            DirFlags {
+                has_git_file: true,
+                has_git_dir: false,
+                under_worktrees_dir: true
+            }
+        );
+        assert!(flags(r"C:\dev\.worktrees\old").under_worktrees_dir);
+        assert!(!flags(r"C:\dev\.worktrees\old").has_git_file);
+        assert!(flags(r"C:\dev\.worktrees\feat\target").is_empty());
+        assert!(flags(r"C:\dev\repo").has_git_dir);
+        assert!(flags(r"C:\dev\.worktrees").is_empty());
+    }
+
+    #[test]
+    fn dir_flags_serialize_as_bits() {
+        let f = DirFlags {
+            has_git_file: true,
+            has_git_dir: false,
+            under_worktrees_dir: true,
+        };
+        let s = serde_json::to_string(&f).expect("ser");
+        assert_eq!(s, "5");
+        assert_eq!(serde_json::from_str::<DirFlags>(&s).expect("de"), f);
+    }
+}

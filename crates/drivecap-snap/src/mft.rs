@@ -422,8 +422,26 @@ fn runlist_offset(attr: &[u8]) -> Result<usize, MftError> {
     Ok(run_off)
 }
 
+/// Where a non-resident attribute's fixed header ends: the name offset for
+/// a named attribute (the name follows the header), else the runlist
+/// offset.
+fn nonresident_header_end(attr: &[u8]) -> Result<usize, MftError> {
+    let run_off = runlist_offset(attr)?;
+    if !is_named(attr)? {
+        return Ok(run_off);
+    }
+    let name_off = usize::from(u16_at(attr, 10)?);
+    if name_off < NONRES_HEADER_LEN || name_off > run_off {
+        return Err(MftError::Truncated);
+    }
+    Ok(name_off)
+}
+
 /// Sizes from a non-resident attribute's header; `None` for a fragment
 /// that does not start at VCN 0 (its size fields are not meaningful).
+///
+/// A sparse or compressed stream must carry `total_allocated` (a 72-byte
+/// header); one whose header is shorter is malformed.
 fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     if u64_at(attr, 16)? != 0 {
         return Ok(None);
@@ -431,10 +449,13 @@ fn nonresident_sizes(attr: &[u8]) -> Result<Option<DataSize>, MftError> {
     let flags = u16_at(attr, 12)?;
     let sparse = flags & ATTR_FLAG_SPARSE != 0;
     let compressed = flags & ATTR_FLAG_COMPRESSION_MASK != 0;
-    let run_off = runlist_offset(attr)?;
+    let header_end = nonresident_header_end(attr)?;
     let mut allocated = u64_at(attr, 40)?;
     let real = u64_at(attr, 48)?;
-    if (sparse || compressed) && run_off >= NONRES_HEADER_WITH_TOTAL {
+    if sparse || compressed {
+        if header_end < NONRES_HEADER_WITH_TOTAL {
+            return Err(MftError::BadAttribute { offset: 0 });
+        }
         allocated = u64_at(attr, 64)?;
     }
     Ok(Some(DataSize {
@@ -873,6 +894,41 @@ mod tests {
             ..NonResident::default()
         }));
         assert_eq!(r.other_allocated, 8192);
+    }
+
+    #[test]
+    fn named_sparse_stream_with_64_byte_header_is_bad_attribute() {
+        // No total_allocated field: the name sits at +64, where a naive read
+        // of total_allocated would pick up the name's UTF-16 as bytes.
+        let r = RecordBuilder::file()
+            .nonresident_data(NonResident {
+                name: "$Bad",
+                allocated: 1 << 40,
+                real: 1 << 40,
+                flags: 0x8000,
+                total_allocated: None,
+                ..NonResident::default()
+            })
+            .build();
+        assert!(matches!(
+            parse_record(&r, 8, &GEO),
+            Err(MftError::BadAttribute { .. })
+        ));
+    }
+
+    #[test]
+    fn unnamed_sparse_stream_with_64_byte_header_is_bad_attribute() {
+        let r = RecordBuilder::file()
+            .nonresident_data(NonResident {
+                flags: 0x8000,
+                total_allocated: None,
+                ..NonResident::default()
+            })
+            .build();
+        assert!(matches!(
+            parse_record(&r, 8, &GEO),
+            Err(MftError::BadAttribute { .. })
+        ));
     }
 
     #[test]

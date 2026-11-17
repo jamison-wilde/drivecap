@@ -10,5 +10,10 @@
 //! - [`mft`] — NTFS MFT `FILE` record parsing: update-sequence fixups,
 //!   `$STANDARD_INFORMATION`, `$FILE_NAME`, unnamed `$DATA` sizes,
 //!   `$ATTRIBUTE_LIST` detection and data-run (runlist) decoding.
+//! - [`tree`] — aggregation of records into a pruned per-folder size tree
+//!   plus a largest-files list.
+//! - [`privacy`] — which folders are another account's profile.
 
 pub mod mft;
+pub mod privacy;
+pub mod tree;
