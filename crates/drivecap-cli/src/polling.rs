@@ -130,11 +130,23 @@ impl Volumes {
     }
 
     /// Runs every volume's alert tick (snooze expiry, reminders).
-    pub fn tick_alerts(&mut self, t: &Timings, now: u64) -> Vec<AlertEvent> {
+    pub fn tick_alerts(&mut self, t: &Timings, now: u64) -> Vec<(VolumeId, AlertEvent)> {
         self.map
             .values_mut()
-            .filter_map(|v| v.alert.tick(&v.rule, now, t))
+            .filter_map(|v| Some((v.info.id.clone(), v.alert.tick(&v.rule, now, t)?)))
             .collect()
+    }
+
+    /// Ends one volume's snooze (the `direBreaksSnooze` option).
+    pub fn wake(&mut self, id: &VolumeId, now: u64) {
+        if let Some(v) = self.map.get_mut(id) {
+            v.alert.wake(now);
+        }
+    }
+
+    /// Whether the volume `id` is snoozed at `now`.
+    pub fn is_snoozed(&self, id: &VolumeId, now: u64) -> bool {
+        self.map.get(id).is_some_and(|v| v.alert.is_snoozed(now))
     }
 
     /// The card was shown: push every warning volume's reminder out.
@@ -176,19 +188,24 @@ impl Volumes {
     /// Header Zz: wakes every at-risk volume if all are snoozed, else
     /// snoozes the awake ones.
     pub fn toggle_snooze_all(&mut self, choice: SnoozeChoice, now: u64) {
-        let mut at_risk = self
-            .map
-            .values()
-            .filter(|v| v.alert.is_at_risk())
-            .peekable();
-        let any = at_risk.peek().is_some();
-        if any && at_risk.all(|v| v.alert.is_snoozed(now)) {
+        if self.all_at_risk_snoozed(now) {
             for v in self.map.values_mut().filter(|v| v.alert.is_at_risk()) {
                 v.alert.wake(now);
             }
         } else {
             self.snooze_all(choice, now);
         }
+    }
+
+    /// Snooze-all is in effect: some volume is at risk and every at-risk
+    /// volume is snoozed (the header Zz reads active).
+    pub fn all_at_risk_snoozed(&self, now: u64) -> bool {
+        let mut at_risk = self
+            .map
+            .values()
+            .filter(|v| v.alert.is_at_risk())
+            .peekable();
+        at_risk.peek().is_some() && at_risk.all(|v| v.alert.is_snoozed(now))
     }
 
     /// A non-snoozed volume is dire (the card is pinned).

@@ -359,8 +359,8 @@ impl Controller {
     fn tick(&mut self, now: u64, fx: &mut Vec<Effect>) {
         self.poll_due(now, fx);
         let events = self.vols.tick_alerts(&self.cfg.timings, now);
-        for ev in events {
-            self.on_event(ev, now);
+        for (id, ev) in events {
+            self.on_event(&id, ev, now);
         }
         self.vis.tick(now, &self.cfg.timings);
         if now.saturating_sub(self.last_rescan) >= RESCAN_INTERVAL_MS {
@@ -398,11 +398,25 @@ impl Controller {
         let s = free.map_or(Sample::Unreachable, Sample::Free);
         // Samples for volumes dropped by a rescan are ignored.
         if let Some(ev) = self.vols.observe(id, s, &self.cfg, now) {
-            self.on_event(ev, now);
+            self.on_event(id, ev, now);
         }
     }
 
-    fn on_event(&mut self, ev: AlertEvent, now: u64) {
+    /// Shows the card for volume `id`'s alert unless something silences
+    /// it: the volume's own snooze (a timed one holds the alert until it
+    /// ends; `direBreaksSnooze` lets dire entry wake it), or snooze-all
+    /// for an unreachable drop.
+    fn on_event(&mut self, id: &VolumeId, ev: AlertEvent, now: u64) {
+        if self.vols.is_snoozed(id, now) {
+            if ev == AlertEvent::EnteredDire && self.cfg.dire_breaks_snooze {
+                self.vols.wake(id, now);
+            } else {
+                return;
+            }
+        }
+        if ev == AlertEvent::BecameUnreachable && self.vols.all_at_risk_snoozed(now) {
+            return;
+        }
         let reason = match ev {
             AlertEvent::Crossing | AlertEvent::EnteredDire => ShowReason::Crossing,
             AlertEvent::Reminder => ShowReason::Reminder,

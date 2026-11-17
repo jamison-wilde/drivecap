@@ -295,6 +295,9 @@ pub struct Config {
     /// Header pin: the card stays on screen (at idle opacity, click-through
     /// at rest) until unpinned.
     pub pinned: bool,
+    /// A volume entering dire wakes its manual snooze (never while
+    /// presenting). Off by default: a snooze holds.
+    pub dire_breaks_snooze: bool,
 }
 
 /// Accepts any JSON number for a percentage so `1000` clamps instead of
@@ -322,6 +325,7 @@ impl Default for Config {
             dire_halo: true,
             level_gaps: true,
             pinned: false,
+            dire_breaks_snooze: false,
         }
     }
 }
@@ -524,6 +528,15 @@ mod tests {
         assert!(c.dire_halo && c.level_gaps);
         assert!(!c.include_usb);
         assert!(!c.pinned);
+    }
+
+    #[test]
+    fn dire_breaks_snooze_defaults_off_and_round_trips() {
+        assert!(!Config::default().dire_breaks_snooze);
+        let c = Config::from_json_str(r#"{"direBreaksSnooze": true}"#).unwrap();
+        assert!(c.dire_breaks_snooze);
+        assert!(c.to_json_string().contains("\"direBreaksSnooze\": true"));
+        assert_eq!(Config::from_json_str(&c.to_json_string()).unwrap(), c);
     }
 
     #[test]

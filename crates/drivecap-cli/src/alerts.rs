@@ -66,10 +66,20 @@ pub enum Sample {
 pub enum Snooze {
     #[default]
     Off,
-    /// Timed snooze ending at `at_ms`.
+    /// Timed snooze ending at `at_ms`. Crossings and dire entry do not end
+    /// it; they are held and replayed when it runs out.
     Until { at_ms: u64, choice: SnoozeChoice },
     /// Until the next crossing or dire entry breaks through.
     NextLevel,
+}
+
+/// The worst alert held back by a timed snooze, replayed at its expiry
+/// while it still applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Crossed down to this level.
+    Level(u64),
+    EnteredDire,
 }
 
 /// What the surface should do in response to a sample or tick.
@@ -170,6 +180,8 @@ pub struct VolumeAlert {
     unreachable_since: Option<u64>,
     /// Reminder interval as of the last warning-zone sample (for [`Self::wake`]).
     interval_ms: u64,
+    /// Alert held by a running timed snooze.
+    held: Option<Held>,
 }
 
 impl VolumeAlert {
@@ -189,8 +201,16 @@ impl VolumeAlert {
             Zone::Warning => self.cross_level(free, rule),
             _ => None,
         };
-        if event.is_some() {
-            self.snooze = Snooze::Off;
+        if let Some(ev) = event {
+            match self.snooze {
+                // A timed snooze holds; the alert replays when it ends.
+                Snooze::Until { at_ms, .. } if now < at_ms => self.hold(ev),
+                // "Until next threshold" ends here (that is its meaning).
+                _ => {
+                    self.snooze = Snooze::Off;
+                    self.held = None;
+                }
+            }
         }
         if self.zone == Zone::Dire && self.snooze == Snooze::NextLevel {
             // Re-entering dire without a fresh EnteredDire (not yet re-armed)
@@ -213,7 +233,9 @@ impl VolumeAlert {
         event
     }
 
-    /// Expires timed snoozes and fires due reminders.
+    /// Expires timed snoozes and fires due reminders. An expiring snooze
+    /// that held a crossing or dire entry still in effect replays it once
+    /// as a [`AlertEvent::Crossing`].
     pub fn tick(&mut self, rule: &Rule, now: u64, t: &Timings) -> Option<AlertEvent> {
         let mut expired = false;
         if let Snooze::Until { at_ms, .. } = self.snooze
@@ -221,6 +243,10 @@ impl VolumeAlert {
         {
             self.snooze = Snooze::Off;
             expired = true;
+            if self.held.take().is_some_and(|h| self.still_applies(h)) {
+                self.reminder_shown(rule, now, t);
+                return Some(AlertEvent::Crossing);
+            }
         }
         if self.zone != Zone::Warning || self.is_snoozed(now) {
             return None;
@@ -253,6 +279,7 @@ impl VolumeAlert {
     /// Ends any snooze; a warning volume's next reminder is a full interval away.
     pub fn wake(&mut self, now: u64) {
         self.snooze = Snooze::Off;
+        self.held = None;
         if self.zone == Zone::Warning {
             self.next_reminder_at = Some(now.saturating_add(self.interval_ms));
         }
@@ -304,6 +331,29 @@ impl VolumeAlert {
             && self.unreachable_since.is_some_and(|since| {
                 now.saturating_sub(since) < t.unreachable_drop_secs.saturating_mul(1000)
             })
+    }
+
+    /// Keeps the worst of the held alerts: dire, else the lowest level.
+    fn hold(&mut self, ev: AlertEvent) {
+        self.held = match (ev, self.held, self.last_warned) {
+            (AlertEvent::EnteredDire, ..) | (_, Some(Held::EnteredDire), _) => {
+                Some(Held::EnteredDire)
+            }
+            (AlertEvent::Crossing, Some(Held::Level(old)), Some(l)) => {
+                Some(Held::Level(old.min(l)))
+            }
+            (AlertEvent::Crossing, None, Some(l)) => Some(Held::Level(l)),
+            _ => self.held,
+        };
+    }
+
+    /// Whether a held alert still describes the volume: still dire, or
+    /// still at or below the held level.
+    fn still_applies(&self, h: Held) -> bool {
+        match h {
+            Held::EnteredDire => self.zone == Zone::Dire,
+            Held::Level(l) => self.is_at_risk() && self.free.is_some_and(|f| f <= l),
+        }
     }
 
     fn observe_unreachable(&mut self, now: u64) -> Option<AlertEvent> {
@@ -508,12 +558,70 @@ mod tests {
     }
 
     #[test]
-    fn entering_dire_breaks_snooze() {
+    fn next_threshold_snooze_still_wakes_on_crossing() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 14.0);
+        a.snooze(SnoozeChoice::NextLevel, 0);
+        assert_eq!(obs(&mut a, 1.0), Some(AlertEvent::EnteredDire));
+        assert!(!a.is_snoozed(0));
+    }
+
+    #[test]
+    fn timed_snooze_survives_dire_entry() {
         let mut a = VolumeAlert::default();
         obs(&mut a, 4.0);
         a.snooze(SnoozeChoice::OneHour, 0);
         assert_eq!(obs(&mut a, 1.0), Some(AlertEvent::EnteredDire));
-        assert_eq!(a.snooze, Snooze::Off);
+        assert!(a.is_snoozed(0), "a timed snooze holds through dire");
+    }
+
+    #[test]
+    fn timed_snooze_survives_crossing() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 14.0);
+        a.snooze(SnoozeChoice::TenMin, 0);
+        assert_eq!(obs(&mut a, 9.0), Some(AlertEvent::Crossing));
+        assert!(a.is_snoozed(0));
+    }
+
+    #[test]
+    fn crossing_during_snooze_fires_when_the_snooze_ends() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 14.0);
+        a.snooze(SnoozeChoice::TenMin, 0);
+        obs(&mut a, 9.0);
+        assert_eq!(a.tick(&rule(), 600_000, &t()), Some(AlertEvent::Crossing));
+        assert_eq!(a.tick(&rule(), 600_001, &t()), None, "one show");
+    }
+
+    #[test]
+    fn dire_during_snooze_fires_when_the_snooze_ends() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 4.0);
+        a.snooze(SnoozeChoice::TenMin, 0);
+        obs(&mut a, 1.0);
+        assert_eq!(a.tick(&rule(), 600_000, &t()), Some(AlertEvent::Crossing));
+    }
+
+    #[test]
+    fn crossing_during_snooze_that_recovered_is_not_replayed() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 50.0);
+        a.observe(Sample::Free(gb(14.0)), &rule(), 0, &t());
+        a.snooze(SnoozeChoice::TenMin, 0);
+        obs(&mut a, 9.0);
+        obs(&mut a, 50.0);
+        assert_eq!(a.tick(&rule(), 600_000, &t()), None);
+    }
+
+    #[test]
+    fn wake_drops_a_held_crossing() {
+        let mut a = VolumeAlert::default();
+        obs(&mut a, 14.0);
+        a.snooze(SnoozeChoice::TenMin, 0);
+        obs(&mut a, 9.0);
+        a.wake(10);
+        assert_ne!(a.tick(&rule(), 600_000, &t()), Some(AlertEvent::Crossing));
     }
 
     #[test]
