@@ -7,6 +7,10 @@
 //! for the folder and its parent — `target` / `build` / `node_modules` are
 //! build output only beside a project marker file.
 
+mod inherit;
+
+pub use inherit::{TreeTags, classify_file_in_tree, classify_tree};
+
 use crate::tree::DirFlags;
 
 /// How safe a cleanup is.
@@ -200,7 +204,8 @@ pub fn classify_dir(d: &DirInput<'_>) -> (Category, Option<Safety>) {
 /// last-modified time.
 ///
 /// An installer in Downloads is likely safe only when its modified time is
-/// known and more than 30 days before `now_unix`.
+/// known and more than 30 days before `now_unix`. For a file in a snapshot
+/// tree, [`classify_file_in_tree`] also inherits its folder's tag.
 pub fn classify_file(
     root: &str,
     path: &str,
@@ -208,29 +213,36 @@ pub fn classify_file(
     now_unix: i64,
 ) -> (Category, Option<Safety>) {
     let c = components(root, path);
-    let Some((name, parent)) = c.split_last() else {
+    let Some((_, parent)) = c.split_last() else {
         return (Category::Other, None);
     };
+    file_specific(&c, modified_unix, now_unix).unwrap_or_else(|| classify_location(parent))
+}
+
+/// The rules about the file itself, which win over any folder tag:
+/// system files, VM disks and snapshots, old installers in Downloads.
+fn file_specific(
+    c: &[String],
+    modified_unix: i64,
+    now_unix: i64,
+) -> Option<(Category, Option<Safety>)> {
+    let (name, parent) = c.split_last()?;
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    if SYSTEM_FILES.contains(&name.as_str()) || under_system_root(&c) {
-        return (Category::System, Some(Safety::System));
+    if SYSTEM_FILES.contains(&name.as_str()) || under_system_root(c) {
+        return Some((Category::System, Some(Safety::System)));
     }
     if VM_DISK_EXTS.contains(&ext) {
-        return (Category::VmDisk, Some(Safety::System));
+        return Some((Category::VmDisk, Some(Safety::System)));
     }
     let vbox_saved = ext == "sav" && parent.last().is_some_and(|p| p == "snapshots");
     if vbox_saved || VM_SNAPSHOT_EXTS.contains(&ext) {
-        return (Category::VmSnapshot, Some(Safety::CheckFirst));
+        return Some((Category::VmSnapshot, Some(Safety::CheckFirst)));
     }
-    let class = classify_location(parent);
-    if class.0 == Category::Downloads
+    let old_installer = classify_location(parent).0 == Category::Downloads
         && INSTALLER_EXTS.contains(&ext)
         && modified_unix > 0
-        && now_unix.saturating_sub(modified_unix) > INSTALLER_AGE_SECS
-    {
-        return (Category::Installer, Some(Safety::LikelySafe));
-    }
-    class
+        && now_unix.saturating_sub(modified_unix) > INSTALLER_AGE_SECS;
+    old_installer.then_some((Category::Installer, Some(Safety::LikelySafe)))
 }
 
 #[cfg(test)]
