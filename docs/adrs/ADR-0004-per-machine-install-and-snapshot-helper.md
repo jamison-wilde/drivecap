@@ -37,11 +37,11 @@
 
 ## Proof (2026-11-16)
 
-- The dev script registered the task, elevated, against the then-release `target\release\drivecap.exe` with `helper --proof`. That build predates gating `--proof` to debug, and the location was user-writable: a hole until `-Unregister`.
+- The dev script registered the task, elevated, against the then-release `target\release\drivecap.exe` with `helper --proof`. That build predates gating `--proof` (now behind the `dev-helper` cargo feature, never shipped), and the location was user-writable: a hole until `-Unregister`.
 - Unelevated, `cargo run --example run_helper_task` → `Run` returned Ok in 5 ms.
 - `proof.txt` 0.3 s later: `user_sid=S-1-5-18`, `is_system=true`, `elevated=true`. No UAC prompt.
 - The fallbacks (task-file SD, a manual-start service) were not needed.
-- Reproduce with a debug build in an admin-only folder (see the example's docs).
+- Reproduce with a `dev-helper` build in an admin-only folder (see the example's docs).
 
 ## Alternatives considered
 

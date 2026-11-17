@@ -12,13 +12,13 @@ Orientation for AI coding tools working in this repo.
 drivecap/
 ├── Cargo.toml                          # workspace
 ├── crates/
-│   └── drivecap-cli/                   # lib + bin (one binary)
+│   ├── drivecap-cli/                   # lib + bin (one binary)
 │       ├── Cargo.toml                  # [lints.rust]/[clippy]/[rustdoc] gates
 │       ├── build.rs                    # winres version metadata + PerMonitorV2 DPI manifest
 │       ├── src/
 │       │   ├── lib.rs                  # Crate-level rustdoc + pub mod declarations
 │       │   ├── bin/
-│       │   │   └── drivecap.rs         # CLI entry: `run` (default) and `status`
+│       │   │   └── drivecap.rs         # CLI entry: `run` (default), `status`, `helper` (elevated snapshot helper)
 │       │   ├── theme.rs                # DPI scale, uncached dark-mode read
 │       │   ├── log.rs                  # LogLevel + FileLogger (log crate) → %TEMP%\drivecap.log
 │       │   ├── error.rs                # DrivecapError + DrivecapResult
@@ -44,9 +44,16 @@ drivecap/
 │       │   ├── menu.rs                 # Pure menu model: card/tray menus, id → Command
 │       │   ├── contextmenu.rs          # TrackPopupMenu wrapper (submenus, checks)
 │       │   ├── popup_wnd.rs            # Opacity / settings popups: geometry, slider, dismissal, window class (+ popup_wnd/render.rs)
-│       │   └── font.rs                 # ChooseFontW picker
+│       │   ├── font.rs                 # ChooseFontW picker
+│       │   ├── helper_task.rs          # Starts the \Drivecap\Snapshot scheduled task (ADR-0004)
+│       │   ├── helper_store.rs         # Protected %ProgramData%\Drivecap store: ACL checks, no-follow opens (ADR-0005) (+ helper_store/files.rs: request take, atomic writes, HelperFsStore)
+│       │   ├── helper.rs               # `drivecap helper` core: drain requests, snapshot, prune (+ helper/win32.rs glue, helper/tests.rs)
+│       │   ├── mft_source.rs           # MftSource seam + Win32MftSource raw $MFT reader (4 MiB streaming)
+│       │   ├── snapshot_requests.rs    # Pure request-file format + validation
+│       │   └── helper_proof.rs         # `dev-helper` feature only: ADR-0004 elevation proof
 │       └── wix/
 │           └── main.wxs                # WiX v4-schema installer definition (built with WiX v7)
+│   └── drivecap-snap/                  # Pure snapshot core: mft (record parser), tree (+ tree/nodes.rs), privacy, snapshot, store, compare, classify
 ├── scripts/
 │   ├── build-msi.sh                    # invokes `wix build`
 │   ├── doc-check.sh                    # RUSTDOCFLAGS="-D warnings" cargo doc gate
@@ -66,7 +73,8 @@ All commands assume `cargo` is on PATH (`export PATH="$HOME/.cargo/bin:$PATH"` i
 - **Run:** `./target/release/drivecap.exe [run|status] [--log-level error|warn|info|debug|trace]` — `run` is the default when no subcommand is given
 - **Build MSI:** `./scripts/build-msi.sh` → `target/wix/drivecap-<version>-x64.msi` (requires WiX v7 — see "MSI installer")
 - **Doc gate:** `./scripts/doc-check.sh` — runs `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`
-- **Pre-push gate:** `cargo fmt && cargo clippy --all-targets && cargo test && ./scripts/doc-check.sh` — all four must pass
+- **Pre-push gate:** `cargo fmt && cargo clippy --all-targets && cargo test && ./scripts/doc-check.sh` — all four must pass (helper work: also `cargo clippy --all-targets -p drivecap-cli --features dev-helper` and `cargo test -p drivecap-cli --features dev-helper`)
+- **Helper live checks (elevated):** `cargo build --profile devopt -p drivecap-cli --features dev-helper`, then `target\devopt\drivecap.exe helper --once C:\ --store-root <repo>\tmp\helper-store-live`. The `dev-helper` feature (`--proof`, `--once`, `--store-root`) is never in a shipped build.
 
 ## Architecture
 

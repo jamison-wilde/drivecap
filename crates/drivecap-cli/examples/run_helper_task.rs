@@ -3,9 +3,10 @@
 //! `%ProgramData%\Drivecap\proof.txt`, and checks it ran as SYSTEM,
 //! elevated.
 //!
-//! Reproducing it today: `--proof` exists only in DEBUG builds (it was in
-//! the release build used for the 2026-11-16 proof, before it was gated).
-//! So: `cargo build -p drivecap-cli`, copy `target\debug\drivecap.exe` to
+//! Reproducing it today: `--proof` exists only with the `dev-helper`
+//! cargo feature (it was in the release build used for the 2026-11-16
+//! proof, before it was gated). So: `cargo build -p drivecap-cli
+//! --features dev-helper`, copy `target\debug\drivecap.exe` to
 //! an admin-only folder (e.g. `C:\Program Files\Drivecap-dev\`, elevated),
 //! register it elevated with
 //! `scripts/dev-register-helper-task.ps1 -Exe <that exe> -Arguments "helper --proof"`,
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use drivecap_cli::helper_task::{HelperLauncher, Win32TaskLauncher};
 
 /// Same location `helper_proof::proof_path` writes (that module is
-/// debug-only, and this example also builds in release).
+/// `dev-helper`-only, and this example builds without it).
 fn proof_path() -> PathBuf {
     let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
     PathBuf::from(base).join("Drivecap").join("proof.txt")
