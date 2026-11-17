@@ -10,6 +10,13 @@ license = "MIT"
 name = "drivecap"
 path = "src/bin/drivecap.rs"
 
+[features]
+# Developer-only helper switches (`helper --proof`, `--once`, `--store-root`).
+# Off by default; never enabled for the shipped build (build-msi.sh uses
+# plain --release). Live checks: `cargo build --profile devopt -p
+# drivecap-cli --features dev-helper`.
+dev-helper = []
+
 [dependencies]
 drivecap-snap = { path = "../drivecap-snap" }
 clap = { version = "4", features = ["derive"] }

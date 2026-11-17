@@ -78,7 +78,7 @@ pub mod controller;
 pub mod error;
 pub mod font;
 pub mod helper;
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 pub mod helper_proof;
 pub mod helper_store;
 pub mod helper_task;

@@ -231,10 +231,10 @@ impl HelperFsStore {
         }
     }
 
-    /// Debug-only store under a developer folder (`helper --once
+    /// `dev-helper` builds only: a store under a developer folder (`helper --once
     /// --store-root`): volume directories are still checked to be real
     /// directories, but not for their owner and DACL.
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-helper")]
     pub fn unverified(root: impl Into<PathBuf>) -> Self {
         HelperFsStore {
             fs: FsStore::new(root),
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join("a.json")).unwrap(), b"new");
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-helper")]
     #[test]
     fn unverified_store_saves_where_fs_store_lists() {
         use drivecap_snap::snapshot::{Reason, SNAPSHOT_VERSION};

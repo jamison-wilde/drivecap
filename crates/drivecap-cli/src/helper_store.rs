@@ -18,6 +18,7 @@ use std::path::Path;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
 };
+use windows::Win32::Security as sec;
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
     SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -32,6 +33,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileInformationByHandle, OPEN_ALWAYS, OPEN_EXISTING,
 };
+use windows::Win32::System::Threading as threading;
 use windows::core::{HSTRING, PWSTR};
 
 use crate::error::{DrivecapError, DrivecapResult};
@@ -409,11 +411,55 @@ pub fn open_helper_log() -> DrivecapResult<File> {
     open_store_append(&crate::paths::helper_log(), crate::log::MAX_LOG_BYTES)
 }
 
-/// Debug builds only (`helper --once --store-root`): [`open_store_append`]
+/// `dev-helper` builds only (`helper --once --store-root`): [`open_store_append`]
 /// without the owner and DACL check, for a developer folder.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 pub fn open_dev_append(path: &Path) -> DrivecapResult<File> {
     open_append(path, crate::log::MAX_LOG_BYTES, None)
+}
+
+/// (user SID string, token elevated?) for this process.
+pub fn token_identity() -> DrivecapResult<(String, bool)> {
+    let mut token = HANDLE::default();
+    // SAFETY: out-param is a valid local; the handle is closed below.
+    unsafe {
+        threading::OpenProcessToken(threading::GetCurrentProcess(), sec::TOKEN_QUERY, &mut token)?
+    };
+    let result = query_token(token);
+    // SAFETY: closes the handle opened above, exactly once.
+    let _ = unsafe { CloseHandle(token) };
+    result
+}
+
+fn query_token(token: HANDLE) -> DrivecapResult<(String, bool)> {
+    // TOKEN_USER plus its trailing SID; u64 storage keeps pointer alignment.
+    let mut buf = vec![0u64; 64];
+    let mut len = 0u32;
+    // SAFETY: buffer is writable for the byte length passed; the SID
+    // pointer inside it is read while `buf` is alive.
+    let sid = unsafe {
+        sec::GetTokenInformation(
+            token,
+            sec::TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 8) as u32,
+            &mut len,
+        )?;
+        let user = &*(buf.as_ptr() as *const sec::TOKEN_USER);
+        sid_string(user.User.Sid)?
+    };
+    let mut elev = sec::TOKEN_ELEVATION::default();
+    // SAFETY: `elev` is a writable TOKEN_ELEVATION of the size passed.
+    unsafe {
+        sec::GetTokenInformation(
+            token,
+            sec::TokenElevation,
+            Some((&mut elev as *mut sec::TOKEN_ELEVATION).cast()),
+            size_of::<sec::TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )?;
+    }
+    Ok((sid, elev.TokenIsElevated != 0))
 }
 
 /// `S-1-…` string for a SID.

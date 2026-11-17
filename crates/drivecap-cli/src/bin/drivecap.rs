@@ -21,8 +21,12 @@
 // causes Windows Terminal (if set as default terminal) to briefly claim
 // the console as a new tab — which then vanishes when `FreeConsole()`
 // runs inside `run()`. Debug builds remain console-subsystem so
-// `cargo run -- status` prints to the terminal during development.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// `cargo run -- status` prints to the terminal during development, and
+// so do `dev-helper` builds (`helper --once` prints its report).
+#![cfg_attr(
+    all(not(debug_assertions), not(feature = "dev-helper")),
+    windows_subsystem = "windows"
+)]
 
 use clap::{Parser, Subcommand};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
@@ -31,9 +35,9 @@ use drivecap_cli::alerts::{Zone, zone_for};
 use drivecap_cli::card_wnd;
 use drivecap_cli::config::Config;
 use drivecap_cli::helper;
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 use drivecap_cli::helper_proof;
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 use drivecap_cli::helper_store;
 use drivecap_cli::log::{self as drivecap_log, LogLevel};
 use drivecap_cli::model::format_free;
@@ -71,19 +75,19 @@ enum Cmd {
     Status,
     /// Elevated snapshot helper (started by the scheduled task)
     Helper {
-        /// Debug builds only (ADR-0004 elevation proof): write the token
+        /// `dev-helper` builds only (ADR-0004 elevation proof): write the token
         /// identity to %ProgramData%\Drivecap\proof.txt and exit
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "dev-helper")]
         #[arg(long)]
         proof: bool,
-        /// Debug builds only (live checks): snapshot this mount (C:\,
+        /// `dev-helper` builds only (live checks): snapshot this mount (C:\,
         /// C:\dev\) without a request file; print timing and coverage
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "dev-helper")]
         #[arg(long, value_name = "MOUNT")]
         once: Option<String>,
-        /// Debug builds only, with --once: use this folder as the store
+        /// `dev-helper` builds only, with --once: use this folder as the store
         /// instead of %ProgramData%\Drivecap (no ACL checks)
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "dev-helper")]
         #[arg(long, value_name = "DIR", requires = "once")]
         store_root: Option<std::path::PathBuf>,
     },
@@ -94,7 +98,7 @@ fn main() {
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::Run => run(cli.log_level),
         Cmd::Status => status(),
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "dev-helper")]
         Cmd::Helper {
             proof,
             once,
@@ -107,7 +111,7 @@ fn main() {
             let dev = once.map(|mount| helper::DevOnce { mount, store_root });
             std::process::exit(helper::main(cli.log_level, dev));
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(feature = "dev-helper"))]
         Cmd::Helper {} => std::process::exit(helper::main(cli.log_level)),
     }
 }
@@ -138,12 +142,12 @@ fn run(level: LogLevel) {
     }
 }
 
-/// Debug builds only (ADR-0004 elevation proof): write the token identity
+/// `dev-helper` builds only (ADR-0004 elevation proof): write the token identity
 /// to `%ProgramData%\Drivecap\proof.txt` under the helper's store checks.
 /// The real helper is [`helper::main`]: it runs as SYSTEM, logs only to
 /// the verified `helper.log` (never `%TEMP%`), and takes no arguments in
 /// release builds (clap rejects any extra argv).
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn helper_proof_main(level: LogLevel) {
     let log_file = helper_store::open_helper_log();
     let store_ok = log_file.is_ok();
@@ -217,7 +221,7 @@ mod tests {
         assert!(matches!(cli.log_level, LogLevel::Debug));
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-helper")]
     #[test]
     fn helper_subcommand_parses_proof_flag() {
         let cli = Cli::try_parse_from(["drivecap", "helper", "--proof"]).expect("parses");
@@ -233,7 +237,7 @@ mod tests {
         ));
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-helper")]
     #[test]
     fn helper_once_takes_a_mount_and_store_root_needs_once() {
         let args = [
@@ -264,6 +268,27 @@ mod tests {
                 Cli::try_parse_from(["drivecap", "helper", extra]).is_err(),
                 "accepted {extra}"
             );
+        }
+    }
+
+    #[cfg(not(feature = "dev-helper"))]
+    #[test]
+    fn default_build_rejects_the_dev_helper_flags() {
+        // Without the `dev-helper` feature (every shipped build, debug or
+        // release) the developer switches do not exist.
+        for args in [
+            &["drivecap", "helper", "--proof"][..],
+            &["drivecap", "helper", "--once", r"C:\"],
+            &[
+                "drivecap",
+                "helper",
+                "--once",
+                r"C:\",
+                "--store-root",
+                r"C:\x",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "accepted {args:?}");
         }
     }
 }

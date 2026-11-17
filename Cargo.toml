@@ -2,8 +2,7 @@
 members = ["crates/drivecap-cli", "crates/drivecap-snap"]
 resolver = "2"
 
-# Optimised build that keeps debug-only flags (`drivecap helper --once`),
-# for timing live checks: `cargo build --profile devopt -p drivecap-cli`.
+# Optimised build for timing live checks, with the dev-only helper flags:
+# `cargo build --profile devopt -p drivecap-cli --features dev-helper`.
 [profile.devopt]
 inherits = "release"
-debug-assertions = true

@@ -38,7 +38,7 @@ use crate::mft_source::MftSource;
 use crate::snapshot_requests::validate_request;
 
 mod win32;
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 pub use win32::DevOnce;
 pub use win32::main;
 

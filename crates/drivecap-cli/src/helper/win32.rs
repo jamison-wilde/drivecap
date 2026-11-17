@@ -31,9 +31,9 @@ use crate::volumes::{self, VolumeSource as _, Win32Volumes};
 /// helpers apart (ADR-0005).
 pub const HELPER_MUTEX: &str = r"Global\Drivecap-Helper-v1";
 
-/// Debug builds only: `helper --once <mount> [--store-root <dir>]`
+/// `dev-helper` builds only: `helper --once <mount> [--store-root <dir>]`
 /// snapshots one volume without a request file (live checks).
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 #[derive(Debug, Clone)]
 pub struct DevOnce {
     /// `C:\` or `C:\dev\` (trailing `\` optional).
@@ -46,9 +46,9 @@ pub struct DevOnce {
 /// `drivecap helper`: returns the process exit code — 0, or
 /// [`HELPER_EXIT_STORE_REFUSED`] when the store fails its trust checks
 /// (nothing is written then, the log included).
-pub fn main(level: LogLevel, #[cfg(debug_assertions)] dev: Option<DevOnce>) -> i32 {
+pub fn main(level: LogLevel, #[cfg(feature = "dev-helper")] dev: Option<DevOnce>) -> i32 {
     volumes::suppress_critical_error_dialogs();
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-helper")]
     if let Some(dev) = dev {
         return dev_once(level, dev);
     }
@@ -307,10 +307,10 @@ impl RequestQueue for NoRequests {
 }
 
 /// `--once`: one synthetic request, never a file.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 struct OnceQueue(String);
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 impl RequestQueue for OnceQueue {
     fn take(&self) -> Vec<(String, Result<String, String>)> {
         vec![("--once".into(), Ok(self.0.clone()))]
@@ -320,7 +320,7 @@ impl RequestQueue for OnceQueue {
 /// `helper --once`: snapshot one mount through the normal [`run`] (no
 /// rate limit), into the verified store or a developer `--store-root`,
 /// and print a timing and coverage summary to the console.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
     use drivecap_snap::snapshot::Reason;
 
@@ -361,11 +361,11 @@ fn dev_once(level: LogLevel, dev: DevOnce) -> i32 {
     i32::from(!out.failed.is_empty())
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 type Prepared = (HelperFsStore, Owner, std::fs::File);
 
 /// The production store checks, as [`production`] runs them.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn prepare_verified_store() -> DrivecapResult<Prepared> {
     let log_file = helper_store::open_helper_log()?;
     let owner = load_owner(&paths::owner_json())?;
@@ -385,7 +385,7 @@ fn prepare_verified_store() -> DrivecapResult<Prepared> {
 
 /// A developer folder: created as needed, no ACL checks (files are still
 /// opened no-follow and identity-checked).
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn prepare_dev_store(root: &Path) -> DrivecapResult<Prepared> {
     let snapshots = root.join("snapshots");
     std::fs::create_dir_all(&snapshots)
@@ -399,16 +399,16 @@ fn prepare_dev_store(root: &Path) -> DrivecapResult<Prepared> {
 }
 
 /// With no `owner.json`: the account running `--once`.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn token_owner() -> DrivecapResult<Owner> {
-    let (sid, _) = crate::helper_proof::token_identity()?;
+    let (sid, _) = crate::helper_store::token_identity()?;
     let file = super::OwnerFile { sid, profile: None };
     Ok(resolve_owner(file, &profile_list_path, &|p| {
         Path::new(p).is_dir()
     }))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn normalize_mount(m: &str) -> String {
     let mut m = m.trim().to_string();
     if !m.ends_with('\\') {
@@ -417,7 +417,7 @@ fn normalize_mount(m: &str) -> String {
     m
 }
 
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn print_once_report(out: &HelperOutcome, elapsed: std::time::Duration) {
     const GB: f64 = 1e9;
     for r in &out.taken {
@@ -444,7 +444,7 @@ fn print_once_report(out: &HelperOutcome, elapsed: std::time::Duration) {
 }
 
 /// This process's peak working set, bytes.
-#[cfg(debug_assertions)]
+#[cfg(feature = "dev-helper")]
 fn peak_working_set() -> usize {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -461,13 +461,13 @@ fn peak_working_set() -> usize {
     }
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn profile_list_finds_the_current_users_profile() {
-        let (sid, _) = crate::helper_proof::token_identity().unwrap();
+        let (sid, _) = crate::helper_store::token_identity().unwrap();
         let listed = profile_list_path(&sid).expect("ProfileList entry");
         let home = std::env::var("USERPROFILE").unwrap();
         assert!(listed.eq_ignore_ascii_case(&home), "{listed} vs {home}");
@@ -490,6 +490,7 @@ mod tests {
         assert!(vols.iter().all(|v| v.id.0.starts_with(r"\\?\Volume{")));
     }
 
+    #[cfg(feature = "dev-helper")]
     #[test]
     fn once_mounts_normalize() {
         assert_eq!(normalize_mount(r"C:"), r"C:\");
