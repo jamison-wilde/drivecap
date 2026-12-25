@@ -111,7 +111,7 @@ Three tags, conservative by default (reviewer + user):
 
 ### 5.5 Entry points
 
-- Card right-click menu and tray right-click menu: **"Where did the space go?"** (opens the window for the right-clicked drive / the worst drive).
+- Card right-click menu and tray right-click menu: **"Where did the space go?"** (opens the window for the right-clicked drive / the worst drive). Double-clicking a drive's row on the card opens it for that drive (User, 2026-12-25).
 - The card stays the small warning surface; no hot-folder UI on the card.
 
 ### 5.6 Privilege, install and privacy

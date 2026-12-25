@@ -49,7 +49,8 @@ tight, and stays out of your way the rest of the time.
   shows `?` instead of freezing anything.
 - **Tray icon.** Its colour shows the worst drive at a glance. Click it
   to see every drive.
-- **Where did the space go?** Right-click the card or the tray icon to see
+- **Where did the space go?** Double-click a drive on the card, or
+  right-click the card or the tray icon, to see
   what grew since the last warning, yesterday or last week, a map of the
   whole drive, and its largest files. See [below](#where-did-the-space-go).
 - Light and dark mode, high-DPI and multi-monitor aware. Asks for admin
@@ -132,8 +133,9 @@ Panel → Programs and Features → Drivecap → Repair, or run the MSI again).
 
 ## Where did the space go?
 
-Right-click the card (on a drive's row, for that drive) or the tray icon
-and pick **Where did the space go?**. A window opens with three views of
+Double-click a drive's row on the card, or right-click the card (on a
+drive's row, for that drive) or the tray icon and pick **Where did the
+space go?**. A window opens with three views of
 the drive, built from *snapshots*: a record of how much space each folder
 takes, taken once a day at a quiet moment, whenever a drive crosses a
 warning level, and when you press **Refresh**.
@@ -195,6 +197,7 @@ list or delete them. The helper's log is `C:\ProgramData\Drivecap\helper.log`
 | Card header ⚙ | Snooze length, font, edit config, quit |
 | Card header chevron | Switch between all drives and warned drives only |
 | Row **Zz** | Snooze just that drive |
+| Double-click a row | Where did the space go? for that drive |
 | Right-click a row | Where did the space go? (that drive), Snooze ▸, Hide this volume, Volumes ▸, Font…, Edit config.json, Quit |
 | Drag the header | Move the card. The position is remembered per monitor. |
 

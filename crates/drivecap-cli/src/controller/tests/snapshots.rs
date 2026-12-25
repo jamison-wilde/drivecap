@@ -234,6 +234,23 @@ fn investigate_opens_the_row_volume_from_its_warning() {
 }
 
 #[test]
+fn investigate_row_opens_that_rows_volume() {
+    let mut c = ctl();
+    sample(&mut c, 50.0, T0);
+    let fx = cmd(&mut c, Command::InvestigateRow(0), T0);
+    assert!(fx.contains(&Effect::OpenInvestigate {
+        volume: c_id(),
+        from_warning: None
+    }));
+    let fx = cmd(&mut c, Command::InvestigateRow(5), T0);
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::OpenInvestigate { .. })),
+        "no such row"
+    );
+}
+
+#[test]
 fn investigate_without_a_row_opens_the_worst_volume() {
     let mut c = Controller::new(Config::default(), true, T0);
     scan(&mut c, vec![c_info("C:"), d_info()], T0);

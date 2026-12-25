@@ -4,7 +4,7 @@
 //! The card is click-through most of the time, so hover is driven by the
 //! animation timer's `GetCursorPos` poll, not `WM_MOUSEMOVE`. Button
 //! messages only arrive while it is interactive. Every `WM_LBUTTONDOWN`
-//! sends `Input::ButtonDown` and captures the mouse; its button-up (or a
+//! (or `WM_LBUTTONDBLCLK`, the class has `CS_DBLCLKS`) sends `Input::ButtonDown` and captures the mouse; its button-up (or a
 //! capture loss) always sends the balancing `Input::DragEnd`.
 
 use windows::Win32::Foundation::{HWND, POINT};
@@ -32,6 +32,17 @@ pub(super) fn click_command(down: Hit, up: Hit) -> Option<Command> {
         Hit::Countdown => Some(Command::CheckNow),
         Hit::RowSnooze(i) => Some(Command::SnoozeRow(i)),
         Hit::Grip | Hit::HeaderEmpty | Hit::Row(_) | Hit::Outside => None,
+    }
+}
+
+/// The command the second press of a double-click performs when released:
+/// on a drive row, "Where did the space go?" for it; elsewhere it is an
+/// ordinary click (header buttons act on each press, as before
+/// `CS_DBLCLKS`).
+pub(super) fn double_click_command(down: Hit, up: Hit) -> Option<Command> {
+    match (down, up) {
+        (Hit::Row(a), Hit::Row(b)) if a == b => Some(Command::InvestigateRow(a)),
+        _ => click_command(down, up),
     }
 }
 
@@ -76,9 +87,12 @@ fn hit_at(st: &AppState, x: i32, y: i32) -> Hit {
         .map_or(Hit::Outside, |l| hit_test(l, x, y))
 }
 
-pub(super) fn on_button_down(hwnd: HWND, st: &mut AppState, x: i32, y: i32) {
+/// A press; `double` = the second press of a double-click
+/// (`WM_LBUTTONDBLCLK`).
+pub(super) fn on_button_down(hwnd: HWND, st: &mut AppState, x: i32, y: i32, double: bool) {
     let hit = hit_at(st, x, y);
     st.press = Some(hit);
+    st.press_double = double;
     st.drag = match (starts_drag(hit), cursor_pos(), st.card_pos) {
         (true, Some(cursor), Some(card)) => Some(DragStart { cursor, card }),
         _ => None,
@@ -104,7 +118,11 @@ pub(super) fn on_button_up(hwnd: HWND, st: &mut AppState, x: i32, y: i32) {
     let mut fx = Vec::new();
     if st.drag.take().is_some() {
         fx.extend(finish_drag(hwnd, st));
-    } else if let Some(cmd) = click_command(down, hit_at(st, x, y)) {
+    } else if let Some(cmd) = if st.press_double {
+        double_click_command(down, hit_at(st, x, y))
+    } else {
+        click_command(down, hit_at(st, x, y))
+    } {
         for c in popups::header_commands(st, cmd) {
             fx.extend(feed(st, Input::Cmd(c)));
         }
@@ -268,6 +286,30 @@ mod tests {
     fn rows_grip_and_header_are_not_clicks() {
         for h in [Hit::Row(0), Hit::Grip, Hit::HeaderEmpty, Hit::Outside] {
             assert_eq!(click_command(h, h), None);
+        }
+    }
+
+    #[test]
+    fn double_click_on_a_row_opens_where_did_the_space_go() {
+        assert_eq!(
+            double_click_command(Hit::Row(1), Hit::Row(1)),
+            Some(Command::InvestigateRow(1))
+        );
+        assert_eq!(double_click_command(Hit::Row(1), Hit::Row(0)), None);
+        assert_eq!(double_click_command(Hit::Row(1), Hit::Outside), None);
+    }
+
+    #[test]
+    fn double_click_elsewhere_is_a_second_click() {
+        let zz = Hit::Button(HeaderButton::SnoozeAll);
+        for (down, up) in [
+            (zz, zz),
+            (Hit::RowSnooze(0), Hit::RowSnooze(0)),
+            (Hit::Countdown, Hit::Countdown),
+            (Hit::Grip, Hit::Grip),
+            (zz, Hit::Outside),
+        ] {
+            assert_eq!(double_click_command(down, up), click_command(down, up));
         }
     }
 

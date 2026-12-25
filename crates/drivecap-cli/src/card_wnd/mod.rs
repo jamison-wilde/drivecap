@@ -60,15 +60,16 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    CS_DBLCLKS, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST,
+    IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
 
@@ -186,6 +187,8 @@ pub struct AppState {
     shown: bool,
     /// Hit under the last `WM_LBUTTONDOWN`, until its button-up.
     press: Option<Hit>,
+    /// That press was a double-click's second (`WM_LBUTTONDBLCLK`).
+    press_double: bool,
     drag: Option<DragStart>,
     /// Notification-area icon; `None` until created (or if it failed).
     tray: Option<Tray>,
@@ -257,6 +260,7 @@ impl AppState {
             halo_painted: None,
             shown: false,
             press: None,
+            press_double: false,
             drag: None,
             tray: None,
             popup: None,
@@ -310,6 +314,8 @@ fn create_and_pump() -> DrivecapResult<()> {
     let hinstance = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        // Double-clicks on a drive row open the investigate window.
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance.into(),
         // SAFETY: a stock system cursor.
@@ -531,7 +537,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return LRESULT(1);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED | WM_RBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
+        | WM_RBUTTONUP => {
             on_mouse(hwnd, msg, lparam_point(lp));
             return handled;
         }
@@ -556,7 +563,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 fn on_mouse(hwnd: HWND, msg: u32, (x, y): (i32, i32)) {
     with_state(hwnd, |st| match msg {
-        WM_LBUTTONDOWN => input::on_button_down(hwnd, st, x, y),
+        WM_LBUTTONDOWN => input::on_button_down(hwnd, st, x, y, false),
+        WM_LBUTTONDBLCLK => input::on_button_down(hwnd, st, x, y, true),
         WM_LBUTTONUP => input::on_button_up(hwnd, st, x, y),
         WM_MOUSEMOVE => input::on_mouse_move(hwnd, st),
         WM_CAPTURECHANGED => input::on_capture_lost(hwnd, st),

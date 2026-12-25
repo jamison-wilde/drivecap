@@ -84,6 +84,8 @@ pub enum Command {
     EditConfig,
     /// "Where did the space go?" for a volume, or (`None`) the worst one.
     Investigate(Option<VolumeId>),
+    /// Double-click on the `i`th row: "Where did the space go?" for it.
+    InvestigateRow(usize),
     Quit,
 }
 
@@ -675,6 +677,11 @@ impl Controller {
             }
             Command::EditConfig => fx.push(Effect::OpenConfig),
             Command::Investigate(target) => self.investigate(target, fx),
+            Command::InvestigateRow(i) => {
+                if let Some(id) = self.row_id(i, now) {
+                    self.investigate(Some(id), fx);
+                }
+            }
             Command::Quit => fx.push(Effect::Quit),
             popup_cmd => self.popup_command(popup_cmd, now, fx),
         }
