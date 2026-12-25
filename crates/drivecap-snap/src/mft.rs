@@ -402,8 +402,10 @@ fn parse_file_name(value: &[u8]) -> Result<FileName, MftError> {
     })?;
     let raw = slice_at(value, 66, name_len * 2)?;
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     Ok(FileName {
         parent_ref,
