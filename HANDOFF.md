@@ -10,12 +10,14 @@ Start here in a fresh session opened at `c:\dev\claude\drivecap`.
 - Pending before merge: from the install log's `install-task: … owner` line, correct the README sentence (and the `main.wxs` install-task comment) about installs elevated with another account's credentials (review M-8).
 - Then: merge `feat/investigate` → `main` locally (no push), delete the SDD workspace.
 
-### Next steps (user feedback on the window, 2026-11-17)
+### Window feedback (2026-11-17) — done 2026-12-25
 
-1. **Map is the default tab** (also covers "no snapshot to compare yet").
-2. **Treemap right-click menu**: Open in Explorer · Copy path. Remove double-click-opens-Explorer on treemap boxes.
-3. **Treemap single click** selects the folder and syncs/scrolls the size tree below to it — no drill-in. **Double click drills in**: the treemap and the size tree below take that folder as their root (breadcrumb to go back up).
-4. **Loading indicator** while a drilled-in view is being computed/laid out.
+1. Map is the default and first tab; a launch from a warning still opens on Changes (spec §5.3).
+2. Treemap boxes: right-click for Open in Explorer · Copy path; double-click no longer opens Explorer (rows still do).
+3. Single click selects the box and scrolls the size tree to it; double click drills in (treemap + size tree rooted there); breadcrumb back selects the folder left.
+4. Loading indicator: not added. The lag was the old 0.3 s single-vs-double-click wait, not computation (largest live level: 86 boxes), so drill-in now redraws on the next frame. Revisit only if it still feels slow.
+
+Also: rustc 1.100.1 (2026-11-25) broke the build — `Stroke::new(<float>, …)` literals now need `_f32`, and clippy's `chunks_exact_to_as_chunks` (fixed in mft.rs, volumes/links.rs).
 
 ## What drivecap is
 

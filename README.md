@@ -138,19 +138,21 @@ the drive, built from *snapshots*: a record of how much space each folder
 takes, taken once a day at a quiet moment, whenever a drive crosses a
 warning level, and when you press **Refresh**.
 
-- **Changes** (the default): how much free space the drive lost since the
-  last warning, yesterday or last week, and which folders grew or shrank.
-  Space the folders don't account for is shown as *unattributed*, so the
-  numbers always add up.
-- **Map**: the whole drive as a treemap (click a box to zoom in) with an
-  expandable size tree underneath.
+- **Map** (the default): the whole drive as a treemap with an expandable
+  size tree underneath. Click a box to select it in the size tree;
+  double-click it to zoom in (the breadcrumb goes back up).
+- **Changes** (where a warning opens it): how much free space the drive
+  lost since the last warning, yesterday or last week, and which folders
+  grew or shrank. Space the folders don't account for is shown as
+  *unattributed*, so the numbers always add up.
 - **Files**: the largest files, optionally grouped by type or category.
 
 Rows are tagged **likely safe** (build output, caches, temp files, old
 installers in Downloads), **check first** (things that may hold work, such
 as worktrees, Downloads, emulator and VM images) or **system / won't
-shrink by itself**. Untagged means unknown, never "safe". Double-click a
-row or box, or right-click it, to open it in Explorer or copy its path.
+shrink by itself**. Untagged means unknown, never "safe". Right-click a
+row or box to open it in Explorer or copy its path; double-clicking a row
+also opens it.
 **Nothing in Drivecap deletes anything**: you decide what to remove.
 
 <table>

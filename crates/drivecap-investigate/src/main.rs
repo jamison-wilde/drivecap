@@ -92,15 +92,21 @@ impl Args {
         None
     }
 
-    /// The tab to open on.
+    /// The tab to open on: Changes when opened from a warning (spec
+    /// §5.3), else Map.
     fn tab(&self) -> app::Tab {
         #[cfg(feature = "dev")]
         match self.tab.as_deref() {
             Some("map") => return app::Tab::Map,
             Some("files") => return app::Tab::Files,
+            Some("changes") => return app::Tab::Changes,
             _ => {}
         }
-        app::Tab::Changes
+        if self.from_warning.is_some() {
+            app::Tab::Changes
+        } else {
+            app::Tab::Map
+        }
     }
 
     /// The store to read, and whether it is a developer's own.
@@ -281,6 +287,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opens_on_map_unless_from_a_warning() {
+        let plain = Args::parse_from(["drivecap-investigate"]);
+        assert_eq!(plain.tab(), app::Tab::Map);
+        let warned = Args::parse_from(["drivecap-investigate", "--from-warning", "1800000000"]);
+        assert_eq!(warned.tab(), app::Tab::Changes);
+    }
 
     #[test]
     fn the_icon_has_a_64px_png() {

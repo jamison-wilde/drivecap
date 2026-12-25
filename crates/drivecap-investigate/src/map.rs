@@ -160,9 +160,12 @@ impl Zoom {
         child && deeper
     }
 
-    /// Go back up to breadcrumb `depth` (0 = the root).
-    pub fn back_to(&mut self, depth: usize) {
+    /// Go back up to breadcrumb `depth` (0 = the root); the folder just
+    /// below it that was left, if any.
+    pub fn back_to(&mut self, depth: usize) -> Option<u32> {
+        let left = self.stack.get(depth + 1).copied();
         self.stack.truncate(depth + 1);
+        left
     }
 
     /// Breadcrumb names, root first.
@@ -171,6 +174,97 @@ impl Zoom {
             .iter()
             .filter_map(|&id| tree.dirs.get(id as usize).map(|d| d.name.clone()))
             .collect()
+    }
+}
+
+/// The Map view's navigation: the zoom stack (whose top is the root of
+/// both the treemap and the size tree), the size tree's open folders, the
+/// selected folder, and a one-shot request to scroll the size tree.
+///
+/// A single click on a box selects it ([`MapNav::select`]); a double
+/// click drills in ([`MapNav::drill`]). Neither waits for the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapNav {
+    zoom: Zoom,
+    expanded: HashSet<u32>,
+    selected: Option<u32>,
+    scroll_to: Option<u32>,
+}
+
+impl Default for MapNav {
+    fn default() -> Self {
+        MapNav {
+            zoom: Zoom::default(),
+            expanded: HashSet::from([0]),
+            selected: None,
+            scroll_to: None,
+        }
+    }
+}
+
+impl MapNav {
+    /// The shown folder: the treemap's and the size tree's root.
+    pub fn root(&self) -> u32 {
+        self.zoom.current()
+    }
+
+    /// The selected folder.
+    pub fn selected(&self) -> Option<u32> {
+        self.selected
+    }
+
+    /// Whether `id` is open in the size tree.
+    pub fn is_expanded(&self, id: u32) -> bool {
+        self.expanded.contains(&id)
+    }
+
+    /// Open or close `id` in the size tree.
+    pub fn toggle(&mut self, id: u32) {
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+    }
+
+    /// Select `id` (a box at the root) and scroll the size tree to its row,
+    /// opening the root so the row is shown.
+    pub fn select(&mut self, id: u32) {
+        self.expanded.insert(self.root());
+        self.selected = Some(id);
+        self.scroll_to = Some(id);
+    }
+
+    /// Drill into `id` (with `kids = children(tree)`): it becomes the root,
+    /// open, scrolled to; whether it did (see [`Zoom::zoom_into`]).
+    pub fn drill(&mut self, kids: &[Vec<u32>], id: u32) -> bool {
+        let did = self.zoom.zoom_into(kids, id);
+        if did {
+            self.expanded.insert(id);
+            self.selected = None;
+            self.scroll_to = Some(id);
+        }
+        did
+    }
+
+    /// Go back up to breadcrumb `depth`, selecting the folder left there.
+    pub fn back_to(&mut self, depth: usize) {
+        if let Some(left) = self.zoom.back_to(depth) {
+            self.select(left);
+        }
+    }
+
+    /// Breadcrumb names, root first.
+    pub fn crumbs(&self, tree: &VolumeTree) -> Vec<String> {
+        self.zoom.crumbs(tree)
+    }
+
+    /// The size tree's visible rows.
+    pub fn rows(&self, kids: &[Vec<u32>]) -> Vec<TreeRow> {
+        tree_rows(kids, self.root(), &self.expanded)
+    }
+
+    /// The pending scroll target, once.
+    pub fn take_scroll(&mut self) -> Option<u32> {
+        self.scroll_to.take()
     }
 }
 
@@ -185,15 +279,15 @@ pub struct TreeRow {
     pub expandable: bool,
 }
 
-/// The visible size-tree rows: the root, and the children (largest first)
-/// of every expanded folder.
-pub fn tree_rows(kids: &[Vec<u32>], expanded: &HashSet<u32>) -> Vec<TreeRow> {
+/// The visible size-tree rows under `root`: `root`, and the children
+/// (largest first) of every expanded folder.
+pub fn tree_rows(kids: &[Vec<u32>], root: u32, expanded: &HashSet<u32>) -> Vec<TreeRow> {
     let mut out = Vec::new();
-    if kids.is_empty() {
+    if kids.get(root as usize).is_none() {
         return out;
     }
     // Depth-first, children pushed in reverse so the largest comes first.
-    let mut stack = vec![(0u32, 0usize)];
+    let mut stack = vec![(root, 0usize)];
     while let Some((id, depth)) = stack.pop() {
         let mine = kids.get(id as usize).map_or(&[][..], Vec::as_slice);
         out.push(TreeRow {
@@ -327,13 +421,64 @@ mod tests {
     #[test]
     fn tree_rows_follow_expansion() {
         let k = children(&tree());
-        let rows = tree_rows(&k, &HashSet::from([0]));
+        let rows = tree_rows(&k, 0, &HashSet::from([0]));
         let ids: Vec<(u32, usize)> = rows.iter().map(|r| (r.id, r.depth)).collect();
         assert_eq!(ids, [(0, 0), (1, 1), (2, 1)]);
-        let rows = tree_rows(&k, &HashSet::from([0, 1]));
+        let rows = tree_rows(&k, 0, &HashSet::from([0, 1]));
         let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
         assert_eq!(ids, [0, 1, 4, 3, 2]);
         assert!(rows[1].expandable && !rows[2].expandable);
+        let rows = tree_rows(&k, 1, &HashSet::from([0, 1]));
+        let ids: Vec<(u32, usize)> = rows.iter().map(|r| (r.id, r.depth)).collect();
+        assert_eq!(ids, [(1, 0), (4, 1), (3, 1)], "rooted at a");
+        assert!(tree_rows(&k, 99, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn single_click_selects_and_scrolls_without_zooming() {
+        let mut n = MapNav::default();
+        n.toggle(0);
+        assert!(!n.is_expanded(0), "the user closed the root");
+        n.select(2);
+        assert_eq!(n.root(), 0, "no zoom");
+        assert_eq!(n.selected(), Some(2));
+        assert!(n.is_expanded(0), "the root reopens so the row shows");
+        assert_eq!(n.take_scroll(), Some(2));
+        assert_eq!(n.take_scroll(), None, "one-shot");
+    }
+
+    #[test]
+    fn double_click_drills_in_and_roots_the_size_tree() {
+        let t = tree();
+        let k = children(&t);
+        let mut n = MapNav::default();
+        n.select(1);
+        assert!(n.drill(&k, 1));
+        assert_eq!(n.root(), 1);
+        assert_eq!(n.selected(), None);
+        assert_eq!(n.crumbs(&t), ["C:\\", "a"]);
+        let ids: Vec<(u32, usize)> = n.rows(&k).iter().map(|r| (r.id, r.depth)).collect();
+        assert_eq!(ids, [(1, 0), (4, 1), (3, 1)], "tree rooted at a, open");
+        assert_eq!(n.take_scroll(), Some(1), "back to the top");
+        assert!(!n.drill(&k, 2), "b is not a child of a");
+        assert!(!n.drill(&k, 4), "a1 has no kept subfolders");
+        assert_eq!(n.root(), 1);
+    }
+
+    #[test]
+    fn breadcrumb_back_selects_the_folder_left() {
+        let t = tree();
+        let k = children(&t);
+        let mut n = MapNav::default();
+        assert!(n.drill(&k, 1));
+        n.take_scroll();
+        n.back_to(0);
+        assert_eq!(n.root(), 0);
+        assert_eq!(n.selected(), Some(1));
+        assert_eq!(n.take_scroll(), Some(1));
+        assert_eq!(n.crumbs(&t), ["C:\\"]);
+        n.back_to(0);
+        assert_eq!(n.selected(), Some(1), "already at the root: unchanged");
     }
 
     #[test]

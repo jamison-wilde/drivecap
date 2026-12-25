@@ -1,43 +1,17 @@
 //! Draws the Map view (spec §5.3, view 2) from [`crate::map`]: the
 //! treemap with its breadcrumb, then the expandable size tree.
 
-use std::collections::HashSet;
-
 use egui::{Align, Color32, FontId, Layout, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::data::ViewData;
 use crate::format;
-use crate::map::{BoxKind, MapBox, Zoom, level, tree_rows, unchanged_30_days, volume_used};
+use crate::map::{BoxKind, MapBox, MapNav, level, unchanged_30_days, volume_used};
 use crate::tags::{self, Chip};
 use crate::theme::Theme;
 use crate::treemap::{Rect, squarify};
-use crate::ui::widgets::{chip, disclosure, item_actions};
+use crate::ui::widgets::{chip, context_actions, disclosure, item_actions};
 use drivecap_snap::classify::Safety;
-
-/// How long a single click on a box waits to see whether it becomes a
-/// double-click (which opens Explorer instead of zooming).
-const CLICK_WAIT_SECS: f64 = 0.3;
-
-/// The Map view's state for one loaded snapshot.
-#[derive(Debug, Default)]
-pub struct MapState {
-    zoom: Zoom,
-    expanded: HashSet<u32>,
-    /// A box clicked once: `(id, time)`, zoomed into unless a
-    /// double-click follows.
-    pending: Option<(u32, f64)>,
-}
-
-impl MapState {
-    /// Fresh state: the root, expanded in the size tree.
-    pub fn new() -> Self {
-        MapState {
-            expanded: HashSet::from([0]),
-            ..Default::default()
-        }
-    }
-}
 
 /// The volume's used bytes when the snapshot was taken (as Windows
 /// reports it: total − free).
@@ -46,7 +20,7 @@ fn snapshot_used(v: &ViewData) -> u64 {
 }
 
 /// Draw the view.
-pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
+pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapNav) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!(
@@ -58,7 +32,7 @@ pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
             .strong(),
         );
         ui.label(
-            RichText::new("click a box to zoom \u{b7} double-click to open in Explorer")
+            RichText::new("click to select \u{b7} double-click to zoom in \u{b7} right-click to open in Explorer")
                 .color(theme.secondary),
         );
     });
@@ -70,9 +44,9 @@ pub fn show(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
     size_tree(ui, theme, v, st);
 }
 
-fn crumbs(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
+fn crumbs(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapNav) {
     ui.horizontal(|ui| {
-        let names = st.zoom.crumbs(&v.snap.tree);
+        let names = st.crumbs(&v.snap.tree);
         let last = names.len().saturating_sub(1);
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
@@ -82,7 +56,7 @@ fn crumbs(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
             if i == last {
                 ui.label(RichText::new(text).strong());
             } else if ui.link(text).clicked() {
-                st.zoom.back_to(i);
+                st.back_to(i);
             }
         }
     });
@@ -104,16 +78,16 @@ fn lighten(c: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
 }
 
-fn treemap(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState, area: egui::Rect) {
-    let current = st.zoom.current();
+fn treemap(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapNav, area: egui::Rect) {
+    let current = st.root();
     let boxes = level(&v.snap.tree, &v.kids, current, snapshot_used(v));
     let items: Vec<(u32, u64)> = boxes.iter().map(|b| (b.id, b.size)).collect();
     let laid = squarify(
         &items,
         Rect::new(area.left(), area.top(), area.width(), area.height()),
     );
-    let now = ui.input(|i| i.time);
-    let mut zoom_to: Option<u32> = None;
+    let mut select: Option<u32> = None;
+    let mut drill: Option<u32> = None;
     for (rank, (id, r)) in laid.iter().enumerate() {
         let Some(b) = boxes.iter().find(|b| b.id == *id) else {
             continue;
@@ -134,31 +108,40 @@ fn treemap(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState, area: eg
             fill
         };
         ui.painter().rect_filled(rect, 3.0, fill);
+        if st.selected() == Some(*id) {
+            ui.painter().rect_stroke(
+                rect,
+                3.0,
+                Stroke::new(2.5_f32, theme.on_colour),
+                egui::StrokeKind::Inside,
+            );
+        }
         label_box(ui, theme, v, b, rect);
         let tip = format!("{} \u{b7} {}", b.label, format::size(b.size));
         let resp = resp.on_hover_text(tip);
-        let zoomable = matches!(b.kind, BoxKind::Folder { zoomable: true });
         if let Some(path) = box_path(v, current, b) {
-            item_actions(&resp, path);
-            if resp.double_clicked() {
-                st.pending = None;
-            } else if resp.clicked() && zoomable {
-                st.pending = Some((*id, now));
+            context_actions(&resp, path);
+        }
+        if let BoxKind::Folder { zoomable } = b.kind {
+            if resp.double_clicked() && zoomable {
+                drill = Some(*id);
+            } else if resp.clicked() {
+                select = Some(*id);
             }
         }
     }
-    if let Some((id, at)) = st.pending
-        && now - at >= CLICK_WAIT_SECS
-    {
-        st.pending = None;
-        zoom_to = Some(id);
-    }
-    if let Some(id) = zoom_to {
-        st.zoom.zoom_into(&v.kids, id);
-    }
-    if st.pending.is_some() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
+    // Both act this frame: the click that drills in is the second of a
+    // double click, so nothing waits to tell them apart.
+    let changed = match (drill, select) {
+        (Some(id), _) => st.drill(&v.kids, id),
+        (None, Some(id)) => {
+            st.select(id);
+            true
+        }
+        (None, None) => false,
+    };
+    if changed {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -217,15 +200,23 @@ fn label_box(ui: &Ui, theme: &Theme, v: &ViewData, b: &MapBox, rect: egui::Rect)
     }
 }
 
-fn size_tree(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
-    let rows = tree_rows(&v.kids, &st.expanded);
+fn size_tree(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapNav) {
+    let rows = st.rows(&v.kids);
+    let scroll = st
+        .take_scroll()
+        .and_then(|id| rows.iter().position(|r| r.id == id));
+    let selected = st.selected();
     let total = v.snap.volume_total.max(1);
     let unchanged = Chip {
         text: "unchanged 30 days".into(),
         safety: Safety::CheckFirst,
     };
     let mut toggle: Option<u32> = None;
-    TableBuilder::new(ui)
+    let mut table = TableBuilder::new(ui);
+    if let Some(i) = scroll {
+        table = table.scroll_to_row(i, Some(Align::Center));
+    }
+    table
         .striped(true)
         .sense(Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
@@ -242,12 +233,13 @@ fn size_tree(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
         .body(|body| {
             body.rows(22.0, rows.len(), |mut row| {
                 let r = rows[row.index()];
+                row.set_selected(selected == Some(r.id));
                 let d = &v.snap.tree.dirs[r.id as usize];
                 let path = v.paths.get(r.id as usize).map_or("", String::as_str);
                 row.col(|ui| {
                     ui.add_space(r.depth as f32 * 16.0);
                     if r.expandable {
-                        let open = st.expanded.contains(&r.id);
+                        let open = st.is_expanded(r.id);
                         if disclosure(ui, open, theme.secondary).clicked() {
                             toggle = Some(r.id);
                         }
@@ -273,7 +265,7 @@ fn size_tree(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
                     ui.painter().rect_stroke(
                         bar,
                         3.0,
-                        Stroke::new(0.5, theme.muted),
+                        Stroke::new(0.5_f32, theme.muted),
                         egui::StrokeKind::Inside,
                     );
                     ui.label(format!("{:.0}%", pct * 100.0));
@@ -289,9 +281,7 @@ fn size_tree(ui: &mut Ui, theme: &Theme, v: &ViewData, st: &mut MapState) {
                 item_actions(&row.response(), path);
             });
         });
-    if let Some(id) = toggle
-        && !st.expanded.remove(&id)
-    {
-        st.expanded.insert(id);
+    if let Some(id) = toggle {
+        st.toggle(id);
     }
 }

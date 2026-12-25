@@ -29,7 +29,7 @@ pub fn sparkline(ui: &mut Ui, points: &[(i64, u64)], w: f32, h: f32, colour: Col
         .collect();
     if pts.len() >= 2 {
         ui.painter()
-            .add(egui::Shape::line(pts, Stroke::new(1.5, colour)));
+            .add(egui::Shape::line(pts, Stroke::new(1.5_f32, colour)));
     }
     resp
 }
@@ -46,12 +46,18 @@ pub fn boxed_text(ui: &Ui, rect: Rect, text: &str, colour: Color32, size: f32) {
 }
 
 /// Double-click opens `path` in Explorer; right-click offers Open in
-/// Explorer and Copy path. Nothing deletes.
+/// Explorer and Copy path ([`context_actions`]). Nothing deletes.
 pub fn item_actions(resp: &Response, path: &str) {
-    let ui_ctx = &resp.ctx;
     if resp.double_clicked() {
-        open_in_explorer(ui_ctx, path);
+        open_in_explorer(&resp.ctx, path);
     }
+    context_actions(resp, path);
+}
+
+/// Right-click offers Open in Explorer and Copy path, for items whose
+/// double-click does something else (treemap boxes drill in).
+pub fn context_actions(resp: &Response, path: &str) {
+    let ui_ctx = &resp.ctx;
     resp.context_menu(|ui| {
         if ui.button("Open in Explorer").clicked() {
             open_in_explorer(ui_ctx, path);

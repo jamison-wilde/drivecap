@@ -11,6 +11,7 @@ use egui::RichText;
 use crate::data::ViewData;
 use crate::files::GroupBy;
 use crate::format;
+use crate::map::MapNav;
 use crate::session::{Cmd, Msg, VolumeChoice};
 use crate::sys::local_offset;
 use crate::theme::Theme;
@@ -25,9 +26,9 @@ const REFRESH_TICK: Duration = Duration::from_secs(1);
 /// The window's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    /// What changed (default).
+    /// What changed (the tab when opened from a warning).
     Changes,
-    /// Treemap + size tree.
+    /// Treemap + size tree (the default tab).
     Map,
     /// Largest files.
     Files,
@@ -47,7 +48,7 @@ pub struct App {
     helper_problem: Option<String>,
     compare_to: CompareTo,
     tab: Tab,
-    map: ui::map::MapState,
+    map: MapNav,
     group_by: GroupBy,
     theme: Theme,
     theme_checked: Instant,
@@ -83,7 +84,7 @@ impl App {
                 CompareTo::Yesterday
             },
             tab,
-            map: ui::map::MapState::new(),
+            map: MapNav::default(),
             group_by: GroupBy::None,
             theme,
             theme_checked: Instant::now(),
@@ -110,7 +111,7 @@ impl App {
                 Msg::Helper(p) => self.helper_problem = p,
                 Msg::Screen(s) => self.on_screen(s),
                 Msg::Loaded(d) => {
-                    self.map = ui::map::MapState::new();
+                    self.map = MapNav::default();
                     self.data = Some(d);
                     self.screen = Screen::Ready;
                     self.refreshing = false;
@@ -236,8 +237,8 @@ impl App {
     fn tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (t, name) in [
-                (Tab::Changes, "Changes"),
                 (Tab::Map, "Map"),
+                (Tab::Changes, "Changes"),
                 (Tab::Files, "Files"),
             ] {
                 let text = RichText::new(name).size(14.0);

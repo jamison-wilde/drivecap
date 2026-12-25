@@ -88,8 +88,8 @@ A drive selector (watched NTFS volumes), and a "snapshot age" line with Refresh.
 
 **Freshness on open (my call):** a warning already takes a snapshot at the crossing, so opening from that warning uses it — no extra read. Opening any other way reuses the latest snapshot if it is under 1 hour old; otherwise the window asks for a new one and shows a progress state (≈ 2–4 s) as its first screen. Refresh always takes a new one. "Free now" in the headline is the live figure; the comparison is between two snapshots, and the difference between the latest snapshot's free space and live free space is shown as part of "unattributed" (with the snapshot age beside it).
 
-1. **Changes (default tab).** Headline: "C: lost 11.4 GB since last warning · free now 21.3 GB". Compare-to selector: **last warning · yesterday · last week**. A breakdown bar of where the change went (growth segments, shrink segments, unattributed). A growth table: folder, size, change, 30-day sparkline, safety tag. When opened from a warning it lands here for that drive.
-2. **Map.** Treemap of the whole drive (area = allocated size; click a box to zoom; breadcrumb to go back up), with an expandable size-tree table underneath (folder, size, % of drive bar). Folders that haven't changed in 30 days carry an "unchanged 30 days" tag (that is how `C:\dev2` gets noticed).
+1. **Changes.** Headline: "C: lost 11.4 GB since last warning · free now 21.3 GB". Compare-to selector: **last warning · yesterday · last week**. A breakdown bar of where the change went (growth segments, shrink segments, unattributed). A growth table: folder, size, change, 30-day sparkline, safety tag. When opened from a warning it lands here for that drive.
+2. **Map (default tab, first; User, 2026-12-25).** Treemap of the whole drive (area = allocated size; click a box to select it and scroll the size tree to it; double-click to zoom in, and the treemap and size tree take that folder as root; breadcrumb to go back up, selecting the folder left), with an expandable size-tree table underneath (folder, size, % of drive bar). Folders that haven't changed in 30 days carry an "unchanged 30 days" tag (that is how `C:\dev2` gets noticed).
 3. **Files.** Largest files: path, size, modified age, category/safety tag; group-by toggle (none · file type · category).
 
 **"Since last warning" (user ruling, 2026-11-17):** the comparison is between the snapshot taken at this warning (the one shown) and the previous warning's snapshot, so the folder rows say what changed between the two warnings. The headline names the previous warning's time ("since last warning (Tue 18:46)"). The gap from the shown snapshot to live free space is not attributed to folders: it is part of "unattributed", with the snapshot's age beside it ("unattributed includes the 2 h since the snapshot"). This is `compare::pick_baseline`'s `LastWarning` rule; the UI text already says this, so no code change.
@@ -97,7 +97,7 @@ A drive selector (watched NTFS volumes), and a "snapshot age" line with Refresh.
 Also allowed later, not in this version: sunburst, stacked area over time, category bar.
 
 **On every file and folder row and treemap box (user):**
-- **Open in Explorer** — double-click and context menu; opens Explorer with the item **selected** (`SHOpenFolderAndSelectItems`), not just its parent.
+- **Open in Explorer** — context menu everywhere, and double-click on rows (treemap boxes use double-click to zoom); opens Explorer with the item **selected** (`SHOpenFolderAndSelectItems`), not just its parent.
 - **Copy path** — context menu.
 - Nothing deletes.
 
